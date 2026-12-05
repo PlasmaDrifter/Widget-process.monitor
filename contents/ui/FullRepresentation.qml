@@ -52,6 +52,7 @@ Item {
     property var cachedDesktopIcons: ({})
     property var prevCpuTicks: ({})
     property real lastCpuPollTime: 0
+    property bool desktopIconsLoaded: false
     property bool firstUpdatePending: false
     property string systemUptimeStr: ""
     property string cpuTempStr: ""
@@ -177,6 +178,9 @@ Item {
     }
 
     function rebuildRows() {
+        if (!root.isWindowVisible)
+            return;
+
         if (root.uptimeDisplayMode === 0)
             root.systemUptimeStr = "";
 
@@ -455,6 +459,9 @@ Item {
     Layout.minimumHeight: popupHeight
     Layout.maximumHeight: popupHeight
     function triggerRefresh() {
+        if (!root.isWindowVisible)
+            return;
+
         systemInfoSource.fetch();
         vmSource.fetchVMs();
         browserProfileSource.fetchBrowserProfiles();
@@ -464,21 +471,29 @@ Item {
     onUptimeDisplayModeChanged: {
         if (uptimeDisplayMode === 0)
             root.systemUptimeStr = "";
-        else
+        else if (root.isWindowVisible)
             systemInfoSource.fetch();
     }
     onIsWindowVisibleChanged: {
         if (isWindowVisible) {
+            if (!desktopIconsLoaded)
+                desktopIconSource.fetchIcons();
             firstUpdatePending = true;
             triggerRefresh();
         } else {
             firstUpdatePending = false;
+            structuralTimer.stop();
             dataUpdateTimer.stop();
+            prevCpuTicks = ({});
+            lastCpuPollTime = 0;
         }
     }
     Component.onCompleted: {
-        desktopIconSource.fetchIcons();
-        triggerRefresh();
+        if (isWindowVisible) {
+            desktopIconSource.fetchIcons();
+            firstUpdatePending = true;
+            triggerRefresh();
+        }
     }
     onSortColumnChanged: rebuildRows()
     onSortAscendingChanged: rebuildRows()
@@ -489,7 +504,10 @@ Item {
         interval: 25
         running: false
         repeat: false
-        onTriggered: root.rebuildRows()
+        onTriggered: {
+            if (root.isWindowVisible)
+                root.rebuildRows();
+        }
     }
 
     Timer {
@@ -498,14 +516,17 @@ Item {
         interval: 250
         running: false
         repeat: false
-        onTriggered: root.rebuildRows()
+        onTriggered: {
+            if (root.isWindowVisible)
+                root.rebuildRows();
+        }
     }
 
     Process.ApplicationDataModel {
         id: appModel
 
         enabledAttributes: ["appName", "iconName", "usage", "memory"]
-        enabled: true
+        enabled: root.isWindowVisible
         cgroupMapping: {
             "session.slice": "services",
             "background.slice": "services",
@@ -531,10 +552,22 @@ Item {
                 "iconName": "preferences-system-services"
             }
         }
-        Component.onCompleted: root.rebuildRows()
-        onModelReset: structuralTimer.restart()
-        onRowsInserted: structuralTimer.restart()
-        onRowsRemoved: structuralTimer.restart()
+        Component.onCompleted: {
+            if (root.isWindowVisible)
+                root.rebuildRows();
+        }
+        onModelReset: {
+            if (root.isWindowVisible)
+                structuralTimer.restart();
+        }
+        onRowsInserted: {
+            if (root.isWindowVisible)
+                structuralTimer.restart();
+        }
+        onRowsRemoved: {
+            if (root.isWindowVisible)
+                structuralTimer.restart();
+        }
         onDataChanged: {
             if (!root.isWindowVisible)
                 return;
@@ -673,7 +706,8 @@ Item {
                 var parsed = JSON.parse((data["stdout"] || "{}").trim() || "{}");
                 if (parsed && typeof parsed === "object") {
                     root.cachedDesktopIcons = parsed;
-                    if (root.browserProfileRows.length > 0)
+                    root.desktopIconsLoaded = true;
+                    if (root.isWindowVisible && root.browserProfileRows.length > 0)
                         root.rebuildRows();
                 }
             } catch (e) {}
