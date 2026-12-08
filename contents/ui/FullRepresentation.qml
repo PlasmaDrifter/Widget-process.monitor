@@ -15,22 +15,37 @@ Item {
     id: root
 
     // row height mirrors the delegate formula
-    readonly property int rowH: Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 4
+    readonly property int rowH: Math.max(Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 4, root.measuredRowH)
     readonly property int headerH: Math.ceil(Kirigami.Units.gridUnit * 1.8)
     readonly property int marginsH: Kirigami.Units.largeSpacing * 3 // top + bottom + gap
+    readonly property int maxPopupHeight: {
+        var sH = (typeof Screen !== "undefined" && Screen.height > 0) ? Screen.height : 0;
+        var aH = (typeof Screen !== "undefined" && Screen.desktopAvailableHeight > 0) ? Screen.desktopAvailableHeight : sH;
+        if (sH <= 0)
+            return 0;
+
+        var hardMax = Math.floor(Math.min(aH, sH * 0.95) - Kirigami.Units.gridUnit * 2);
+        return Math.max(marginsH + headerH + rowH * 4, hardMax);
+    }
     // While the model is loading rows is empty; use a tall enough fallback
     // so Plasma never caches a 1-row height.  Once data arrives we snap to
-    // the exact count.  minimumHeight == preferredHeight forces Plasma to
-    // always respect this value even if it has a stale cached size.
+    // the exact count.  Updating minimumHeight and maximumHeight in valid
+    // min <= max order forces Plasma to respect dynamic counts without races.
     readonly property int popupHeight: {
-        if (rows.length === 0)
-            return Kirigami.Units.gridUnit * 20;
+        var rawH;
+        if (rows.length === 0) {
+            rawH = Kirigami.Units.gridUnit * 20;
+        } else {
+            rawH = marginsH + headerH + rows.length * rowH;
+            if ((root.uptimeDisplayMode !== 0 && root.systemUptimeStr !== "") || root.cpuTempStr !== "" || root.gpuTempStr !== "") {
+                var infoH = Kirigami.Units.gridUnit * 1.5;
+                if (typeof topInfoRow !== "undefined" && topInfoRow && topInfoRow.implicitHeight > 0)
+                    infoH = Math.max(infoH, Math.ceil(topInfoRow.implicitHeight) + Kirigami.Units.largeSpacing);
 
-        var baseH = marginsH + headerH + rows.length * rowH;
-        if ((root.uptimeDisplayMode !== 0 && root.systemUptimeStr !== "") || root.cpuTempStr !== "" || root.gpuTempStr !== "")
-            baseH += Kirigami.Units.gridUnit * 1.5;
-
-        return baseH;
+                rawH += Math.ceil(infoH);
+            }
+        }
+        return maxPopupHeight > 0 ? Math.min(rawH, maxPopupHeight) : rawH;
     }
     readonly property int colName: 0
     readonly property int colIcon: 1
@@ -54,6 +69,8 @@ Item {
     property real lastCpuPollTime: 0
     property bool desktopIconsLoaded: false
     property bool firstUpdatePending: false
+    property int heightReconcileAttempts: 0
+    property int measuredRowH: 0
     property string systemUptimeStr: ""
     property string cpuTempStr: ""
     property string gpuTempStr: ""
@@ -451,13 +468,35 @@ Item {
         root.rebuildRows();
     }
 
+    function syncPopupHeight() {
+        var h = root.popupHeight;
+        if (h <= 0)
+            return;
+
+        root.heightReconcileAttempts = 0;
+        root.Layout.preferredHeight = h;
+        // Maintain min <= max ordering so AppletPopup never clamps back to the
+        // previous size while individual Layout bindings propagate.
+        if (h > root.Layout.maximumHeight) {
+            root.Layout.maximumHeight = h;
+            root.Layout.minimumHeight = h;
+        } else {
+            root.Layout.minimumHeight = h;
+            root.Layout.maximumHeight = h;
+        }
+        if (root.isWindowVisible && Math.abs(root.height - h) > 2)
+            heightReconcileTimer.restart();
+    }
+
     implicitWidth: Kirigami.Units.gridUnit * 32
     implicitHeight: popupHeight
     Layout.preferredWidth: implicitWidth
     Layout.minimumWidth: Kirigami.Units.gridUnit * 24
-    Layout.preferredHeight: popupHeight
-    Layout.minimumHeight: popupHeight
-    Layout.maximumHeight: popupHeight
+    onPopupHeightChanged: syncPopupHeight()
+    onHeightChanged: {
+        if (root.isWindowVisible && popupHeight > 0 && Math.abs(height - popupHeight) > 2)
+            heightReconcileTimer.restart();
+    }
     function triggerRefresh() {
         if (!root.isWindowVisible)
             return;
@@ -476,11 +515,15 @@ Item {
     }
     onIsWindowVisibleChanged: {
         if (isWindowVisible) {
+            root.heightReconcileAttempts = 0;
+            syncPopupHeight();
+            heightReconcileTimer.restart();
             if (!desktopIconsLoaded)
                 desktopIconSource.fetchIcons();
             firstUpdatePending = true;
             triggerRefresh();
         } else {
+            heightReconcileTimer.stop();
             firstUpdatePending = false;
             structuralTimer.stop();
             dataUpdateTimer.stop();
@@ -489,6 +532,7 @@ Item {
         }
     }
     Component.onCompleted: {
+        syncPopupHeight();
         if (isWindowVisible) {
             desktopIconSource.fetchIcons();
             firstUpdatePending = true;
@@ -497,6 +541,43 @@ Item {
     }
     onSortColumnChanged: rebuildRows()
     onSortAscendingChanged: rebuildRows()
+
+    Timer {
+        id: heightReconcileTimer
+
+        interval: 40
+        running: false
+        repeat: false
+        onTriggered: {
+            if (!root.isWindowVisible)
+                return;
+
+            var h = root.popupHeight;
+            if (h <= 0 || Math.abs(root.height - h) <= 2) {
+                root.heightReconcileAttempts = 0;
+                return;
+            }
+            if (root.heightReconcileAttempts >= 5)
+                return;
+
+            root.heightReconcileAttempts++;
+            var w = root.Window.window;
+            if (w && w.visible) {
+                if (root.height > h) {
+                    root.Layout.maximumHeight = h + 1;
+                    root.Layout.maximumHeight = h;
+                } else {
+                    root.Layout.minimumHeight = Math.max(1, h - 1);
+                    root.Layout.minimumHeight = h;
+                }
+                if (root.height > 0) {
+                    var pad = w.height - root.height;
+                    if (pad >= 0 && pad < 100)
+                        w.height = h + pad;
+                }
+            }
+        }
+    }
 
     Timer {
         id: structuralTimer
@@ -876,6 +957,10 @@ Item {
 
                     width: listView.width
                     height: Math.max(Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 4, row.implicitHeight)
+                    Component.onCompleted: {
+                        if (row.implicitHeight > root.measuredRowH)
+                            root.measuredRowH = Math.ceil(row.implicitHeight);
+                    }
 
                     HoverHandler {
                         id: delegateHover
