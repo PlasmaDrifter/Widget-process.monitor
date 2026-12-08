@@ -66,6 +66,8 @@ Item {
     property var browserProfileRows: []
     property var cachedDesktopIcons: ({})
     property var prevCpuTicks: ({})
+    property var wrapperOnlyPids: ({})
+    property bool wrapperPidsLoaded: false
     property real lastCpuPollTime: 0
     property bool desktopIconsLoaded: false
     property bool firstUpdatePending: false
@@ -248,6 +250,21 @@ Item {
             var cpuRaw = String(appModel.data(cpuIdx, Process.ProcessDataModel.FormattedValue) || "0.0 %");
             var memFmt = String(appModel.data(memIdx, Process.ProcessDataModel.FormattedValue) || "–");
             var pids = appModel.data(nameIdx, Process.ProcessDataModel.PIDs) || [];
+            if (!pids || pids.length === 0)
+                continue;
+
+            if (root.wrapperPidsLoaded) {
+                var hasLiveAppProc = false;
+                for (var p = 0; p < pids.length; p++) {
+                    var pidKey = String(parseInt(pids[p], 10));
+                    if (!root.wrapperOnlyPids[pidKey]) {
+                        hasLiveAppProc = true;
+                        break;
+                    }
+                }
+                if (!hasLiveAppProc)
+                    continue;
+            }
             var rawVal = root.parseLeadingNumber(cpuRaw);
             var scaledVal = rawVal / root.cpuCoreCount;
             if (isNaN(scaledVal) || !isFinite(scaledVal))
@@ -286,6 +303,22 @@ Item {
             var line = lines[i].trim();
             if (!line)
                 continue;
+
+            if (line.indexOf("WRAPPERS:") === 0) {
+                var wrapStr = line.substring(9).trim();
+                var nextWrappers = {
+                };
+                if (wrapStr.length > 0) {
+                    var wrapParts = wrapStr.split(",");
+                    for (var w = 0; w < wrapParts.length; w++) {
+                        if (wrapParts[w])
+                            nextWrappers[wrapParts[w]] = true;
+                    }
+                }
+                root.wrapperOnlyPids = nextWrappers;
+                root.wrapperPidsLoaded = true;
+                continue;
+            }
 
             var parts = line.split(/\s+/);
             if (parts.length < 4)
@@ -346,6 +379,22 @@ Item {
             var line = lines[i].trim();
             if (!line)
                 continue;
+
+            if (line.indexOf("WRAPPERS:") === 0) {
+                var wrapStr = line.substring(9).trim();
+                var nextWrappers = {
+                };
+                if (wrapStr.length > 0) {
+                    var wrapParts = wrapStr.split(",");
+                    for (var w = 0; w < wrapParts.length; w++) {
+                        if (wrapParts[w])
+                            nextWrappers[wrapParts[w]] = true;
+                    }
+                }
+                root.wrapperOnlyPids = nextWrappers;
+                root.wrapperPidsLoaded = true;
+                continue;
+            }
 
             var parts = line.split(/\s+/);
             if (parts.length < 5)
@@ -528,6 +577,8 @@ Item {
             structuralTimer.stop();
             dataUpdateTimer.stop();
             prevCpuTicks = ({});
+            wrapperOnlyPids = ({});
+            wrapperPidsLoaded = false;
             lastCpuPollTime = 0;
         }
     }
@@ -799,7 +850,7 @@ Item {
         id: browserProfileSource
 
         function fetchBrowserProfiles() {
-            connectSource("python3 -c \"import os\nnames = {'firefox','firefox-bin','chrome','google-chrome','chromium','brave','brave-browser'}\nprocs = []\nfor e in os.scandir('/proc'):\n    if not e.name.isdigit(): continue\n    pid = e.name\n    try:\n        with open(f'/proc/{pid}/cmdline', 'rb') as f: raw = f.read()\n        if not raw: continue\n        cmd = raw.replace(b'\\x00', b' ').decode('utf-8', 'ignore')\n        exe = cmd.split(None, 1)[0].lower() if cmd.strip() else ''\n        base = exe.rsplit('/', 1)[-1]\n        if not ('/zen/' in exe or base.startswith('zen') or base in names): continue\n        with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n        ap = s[s.rfind(')')+2:].split()\n        if len(ap) < 22: continue\n        pss = int(ap[21]) * 4\n        try:\n            with open(f'/proc/{pid}/smaps_rollup', 'r') as f:\n                for line in f:\n                    if line.startswith('Pss:'):\n                        pss = int(line.split()[1]); break\n        except OSError: pass\n        procs.append(f'{pid} {int(ap[1])} {int(ap[11])+int(ap[12])} {pss} {cmd}')\n    except (OSError, ValueError): continue\nprint('\\n'.join(procs))\" 2>/dev/null || true");
+            connectSource("python3 -c \"import os\nnames = {'firefox','firefox-bin','chrome','google-chrome','chromium','brave','brave-browser'}\nwrappers = {'bwrap','srt-bwrap','xdg-dbus-proxy','firejail','dwarfs','fusermount','fusermount3','zypak-helper','zypak-sandbox'}\nprocs, wrap = [], []\nfor e in os.scandir('/proc'):\n    if not e.name.isdigit(): continue\n    pid = e.name\n    try:\n        with open(f'/proc/{pid}/cmdline', 'rb') as f: raw = f.read()\n        if not raw:\n            with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n            ap = s[s.rfind(')')+2:].split()\n            if ap and ap[0] == 'Z': wrap.append(pid)\n            continue\n        cmd = raw.replace(b'\\x00', b' ').decode('utf-8', 'ignore')\n        exe = cmd.split(None, 1)[0].lower() if cmd.strip() else ''\n        base = exe.rsplit('/', 1)[-1]\n        if base in wrappers or base.startswith('glycin-'):\n            wrap.append(pid)\n            continue\n        if not ('/zen/' in exe or base.startswith('zen') or base in names): continue\n        with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n        ap = s[s.rfind(')')+2:].split()\n        if len(ap) < 22: continue\n        pss = int(ap[21]) * 4\n        try:\n            with open(f'/proc/{pid}/smaps_rollup', 'r') as f:\n                for line in f:\n                    if line.startswith('Pss:'):\n                        pss = int(line.split()[1]); break\n        except OSError: pass\n        procs.append(f'{pid} {int(ap[1])} {int(ap[11])+int(ap[12])} {pss} {cmd}')\n    except (OSError, ValueError): continue\nprint('WRAPPERS:' + ','.join(wrap))\nif procs: print('\\n'.join(procs))\" 2>/dev/null || true");
         }
 
         engine: "executable"
