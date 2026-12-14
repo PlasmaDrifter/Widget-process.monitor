@@ -13,6 +13,10 @@
             <label>Panel icon name</label>
             <default>ksysguard</default>
         </entry>
+        <entry name="iconSize" type="Int">
+            <label>Panel icon size in pixels</label>
+            <default>22</default>
+        </entry>
         <entry name="colorizeIcon" type="Bool">
             <label>Tint the panel icon with a custom colour</label>
             <default>false</default>
