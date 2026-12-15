@@ -65,6 +65,8 @@ Item {
     property var vmRows: []
     property var browserProfileRows: []
     property var cachedDesktopIcons: ({})
+    property var cachedDesktopApps: ({})
+    property var standaloneProcs: ({})
     property var prevCpuTicks: ({})
     property var wrapperOnlyPids: ({})
     property bool wrapperPidsLoaded: false
@@ -166,6 +168,21 @@ Item {
         else if (unit.indexOf("k") >= 0)
             multiplier = 1000;
         return num * multiplier;
+    }
+
+    function formatMemoryBytes(bytes) {
+        if (!bytes || bytes <= 0)
+            return "0 MiB";
+
+        var gb = bytes / (1024 * 1024 * 1024);
+        if (gb >= 1)
+            return gb.toFixed(1) + " GiB";
+
+        var mb = bytes / (1024 * 1024);
+        if (mb >= 1)
+            return mb.toFixed(1) + " MiB";
+
+        return (bytes / 1024).toFixed(0) + " KiB";
     }
 
     function parseLeadingNumber(str) {
@@ -270,15 +287,90 @@ Item {
             if (isNaN(scaledVal) || !isFinite(scaledVal))
                 scaledVal = 0;
 
-            out.push({
-                "appName": appName,
-                "iconName": iconName,
-                "cpuFmt": scaledVal.toFixed(1) + "%",
-                "cpuRaw": scaledVal,
-                "memFmt": memFmt,
-                "memVal": root.parseMemoryBytes(memFmt),
-                "pids": pids
-            });
+            var splitGroups = {};
+            var hasSplits = false;
+            var remainingPids = [];
+            var splitCpuTotal = 0;
+            var splitMemTotal = 0;
+            if (root.desktopIconsLoaded && root.standaloneProcs) {
+                for (var spIdx = 0; spIdx < pids.length; spIdx++) {
+                    var pidNum = parseInt(pids[spIdx], 10);
+                    var sp = root.standaloneProcs[pidNum];
+                    var deskApp = sp ? root.cachedDesktopApps[sp.base] : null;
+                    if (deskApp && deskApp.name) {
+                        var deskLower = deskApp.name.toLowerCase();
+                        var sameApp = (deskLower === appLower ||
+                                       appLower.indexOf(deskLower) !== -1 ||
+                                       deskLower.indexOf(appLower) !== -1);
+                        if (!sameApp) {
+                            hasSplits = true;
+                            if (!splitGroups[deskApp.name]) {
+                                splitGroups[deskApp.name] = {
+                                    "appName": deskApp.name,
+                                    "iconName": deskApp.icon || "application-x-executable",
+                                    "cpuRaw": 0,
+                                    "memVal": 0,
+                                    "pids": []
+                                };
+                            }
+                            splitGroups[deskApp.name].cpuRaw += sp.cpuRaw;
+                            splitGroups[deskApp.name].memVal += sp.memVal;
+                            splitGroups[deskApp.name].pids.push(pidNum);
+                            splitCpuTotal += sp.cpuRaw;
+                            splitMemTotal += sp.memVal;
+                            continue;
+                        }
+                    }
+                    remainingPids.push(pids[spIdx]);
+                }
+            }
+
+            if (hasSplits) {
+                var remainingHasLive = false;
+                for (var rp = 0; rp < remainingPids.length; rp++) {
+                    var rKey = String(parseInt(remainingPids[rp], 10));
+                    if (!root.wrapperPidsLoaded || !root.wrapperOnlyPids[rKey]) {
+                        remainingHasLive = true;
+                        break;
+                    }
+                }
+                if (remainingHasLive) {
+                    var adjCpu = Math.max(0, scaledVal - splitCpuTotal);
+                    var adjMemVal = Math.max(0, root.parseMemoryBytes(memFmt) - splitMemTotal);
+                    out.push({
+                        "appName": appName,
+                        "iconName": iconName,
+                        "cpuFmt": adjCpu.toFixed(1) + "%",
+                        "cpuRaw": adjCpu,
+                        "memFmt": root.formatMemoryBytes(adjMemVal),
+                        "memVal": adjMemVal,
+                        "pids": remainingPids
+                    });
+                }
+                var sgKeys = Object.keys(splitGroups);
+                for (var sg = 0; sg < sgKeys.length; sg++) {
+                    var grp = splitGroups[sgKeys[sg]];
+                    out.push({
+                        "appName": grp.appName,
+                        "iconName": grp.iconName,
+                        "cpuFmt": grp.cpuRaw.toFixed(1) + "%",
+                        "cpuRaw": grp.cpuRaw,
+                        "memFmt": root.formatMemoryBytes(grp.memVal),
+                        "memVal": grp.memVal,
+                        "pids": grp.pids
+                    });
+                }
+            } else {
+                out.push({
+                    "appName": appName,
+                    "iconName": iconName,
+                    "cpuFmt": scaledVal.toFixed(1) + "%",
+                    "cpuRaw": scaledVal,
+                    "memFmt": memFmt,
+                    "memVal": root.parseMemoryBytes(memFmt),
+                    "pids": pids
+                });
+            }
         }
         for (var j = 0; j < root.vmRows.length; j++) {
             out.push(root.vmRows[j]);
@@ -317,6 +409,33 @@ Item {
                 }
                 root.wrapperOnlyPids = nextWrappers;
                 root.wrapperPidsLoaded = true;
+                continue;
+            }
+
+            if (line.indexOf("APP:") === 0) {
+                var appParts = line.substring(4).trim().split(/\s+/);
+                if (appParts.length >= 5) {
+                    var apPid = parseInt(appParts[0]);
+                    var apPpid = parseInt(appParts[1]);
+                    var apTimes = parseInt(appParts[2]) || 0;
+                    var apRssKb = parseFloat(appParts[3]) || 0;
+                    var apBase = appParts.slice(4).join(" ").toLowerCase();
+                    var apPrev = (root.prevCpuTicks && root.prevCpuTicks[apPid] !== undefined) ? root.prevCpuTicks[apPid] : apTimes;
+                    var apDelta = Math.max(0, apTimes - apPrev);
+                    var apCpuInst = (apDelta / 100) / dt * 100;
+                    var apScaledCpu = apCpuInst / root.cpuCoreCount;
+                    if (isNaN(apScaledCpu) || !isFinite(apScaledCpu))
+                        apScaledCpu = 0;
+
+                    nextCpuTicks[apPid] = apTimes;
+                    nextStandaloneProcs[apPid] = {
+                        "pid": apPid,
+                        "ppid": apPpid,
+                        "base": apBase,
+                        "cpuRaw": apScaledCpu,
+                        "memVal": apRssKb * 1024
+                    };
+                }
                 continue;
             }
 
@@ -361,6 +480,7 @@ Item {
     function parseBrowserProfiles(stdout) {
         if (!stdout) {
             root.browserProfileRows = [];
+            root.standaloneProcs = ({});
             root.rebuildRows();
             return ;
         }
@@ -368,6 +488,8 @@ Item {
         var now = Date.now();
         var dt = root.lastCpuPollTime > 0 ? Math.max(0.1, (now - root.lastCpuPollTime) / 1000) : 1;
         var nextCpuTicks = {
+        };
+        var nextStandaloneProcs = {
         };
         var lines = psOutput.trim().split("\n");
         var profiles = {
@@ -393,6 +515,33 @@ Item {
                 }
                 root.wrapperOnlyPids = nextWrappers;
                 root.wrapperPidsLoaded = true;
+                continue;
+            }
+
+            if (line.indexOf("APP:") === 0) {
+                var appParts = line.substring(4).trim().split(/\s+/);
+                if (appParts.length >= 5) {
+                    var apPid = parseInt(appParts[0]);
+                    var apPpid = parseInt(appParts[1]);
+                    var apTimes = parseInt(appParts[2]) || 0;
+                    var apRssKb = parseFloat(appParts[3]) || 0;
+                    var apBase = appParts.slice(4).join(" ").toLowerCase();
+                    var apPrev = (root.prevCpuTicks && root.prevCpuTicks[apPid] !== undefined) ? root.prevCpuTicks[apPid] : apTimes;
+                    var apDelta = Math.max(0, apTimes - apPrev);
+                    var apCpuInst = (apDelta / 100) / dt * 100;
+                    var apScaledCpu = apCpuInst / root.cpuCoreCount;
+                    if (isNaN(apScaledCpu) || !isFinite(apScaledCpu))
+                        apScaledCpu = 0;
+
+                    nextCpuTicks[apPid] = apTimes;
+                    nextStandaloneProcs[apPid] = {
+                        "pid": apPid,
+                        "ppid": apPpid,
+                        "base": apBase,
+                        "cpuRaw": apScaledCpu,
+                        "memVal": apRssKb * 1024
+                    };
+                }
                 continue;
             }
 
@@ -513,6 +662,7 @@ Item {
                 "appTitle": pObj.appTitle
             });
         }
+        root.standaloneProcs = nextStandaloneProcs;
         root.browserProfileRows = temp;
         root.rebuildRows();
     }
@@ -827,7 +977,7 @@ Item {
         id: desktopIconSource
 
         function fetchIcons() {
-            connectSource("python3 -c \"import glob, os, re, json; icons = {}; [icons.update({wm.group(1).strip().lower(): ic.group(1).strip()}) for path in glob.glob(os.path.expanduser('~/.local/share/applications/*.desktop')) + glob.glob('/usr/share/applications/*.desktop') if os.path.exists(path) for content in [open(path, errors='ignore').read()] for wm in [re.search(r'^StartupWMClass=(.*)$', content, re.M)] if wm for ic in [re.search(r'^Icon=(.*)$', content, re.M)] if ic]; print(json.dumps(icons))\" 2>/dev/null || echo '{}'");
+            connectSource("python3 -c \"import glob, os, re, json, shlex\nskip = {'sh','bash','zsh','fish','dash','env','python','python3','python2','perl','ruby','node','java','flatpak','gio','xdg-open','pkexec','sudo','systemd-run','bwrap','srt-bwrap','firejail','dwarfs','fusermount','fusermount3','xdg-dbus-proxy','zypak-helper','zypak-sandbox','zen','zen-bin','firefox','firefox-bin','chrome','google-chrome','chromium','brave','brave-browser'}\nwm_icons, exec_apps = {}, {}\nfor path in glob.glob('/usr/share/applications/*.desktop') + glob.glob(os.path.expanduser('~/.local/share/applications/*.desktop')):\n    if not os.path.exists(path): continue\n    try: content = open(path, errors='ignore').read()\n    except OSError: continue\n    sec = content.split('[Desktop Action', 1)[0]\n    ic = re.search(r'^Icon=(.*)$', sec, re.M)\n    wm = re.search(r'^StartupWMClass=(.*)$', sec, re.M)\n    if wm and ic: wm_icons[wm.group(1).strip().lower()] = ic.group(1).strip()\n    if re.search(r'^NoDisplay=true', sec, re.M | re.I) or re.search(r'^Hidden=true', sec, re.M | re.I): continue\n    tp = re.search(r'^Type=(.*)$', sec, re.M)\n    if not tp or tp.group(1).strip() != 'Application': continue\n    nm = re.search(r'^Name=(.*)$', sec, re.M)\n    ex = re.search(r'^Exec=(.*)$', sec, re.M)\n    if not (nm and ex): continue\n    try: parts = shlex.split(ex.group(1).strip())\n    except ValueError: parts = ex.group(1).strip().split()\n    idx = 0\n    if parts and os.path.basename(parts[0]) == 'env':\n        idx = 1\n        while idx < len(parts) and '=' in parts[idx]: idx += 1\n    if idx >= len(parts): continue\n    base = os.path.basename(parts[idx]).lower()\n    if base in skip or base.startswith('%'): continue\n    exec_apps[base] = {'name': nm.group(1).strip(), 'icon': ic.group(1).strip() if ic else 'application-x-executable'}\nprint(json.dumps({'wmIcons': wm_icons, 'execApps': exec_apps}))\" 2>/dev/null || echo '{}'");
         }
 
         engine: "executable"
@@ -837,10 +987,13 @@ Item {
             try {
                 var parsed = JSON.parse((data["stdout"] || "{}").trim() || "{}");
                 if (parsed && typeof parsed === "object") {
-                    root.cachedDesktopIcons = parsed;
+                    root.cachedDesktopIcons = parsed.wmIcons || ({});
+                    root.cachedDesktopApps = parsed.execApps || ({});
                     root.desktopIconsLoaded = true;
-                    if (root.isWindowVisible && root.browserProfileRows.length > 0)
+                    if (root.isWindowVisible) {
+                        browserProfileSource.fetchBrowserProfiles();
                         root.rebuildRows();
+                    }
                 }
             } catch (e) {}
         }
@@ -850,7 +1003,8 @@ Item {
         id: browserProfileSource
 
         function fetchBrowserProfiles() {
-            connectSource("python3 -c \"import os\nnames = {'firefox','firefox-bin','chrome','google-chrome','chromium','brave','brave-browser'}\nwrappers = {'bwrap','srt-bwrap','xdg-dbus-proxy','firejail','dwarfs','fusermount','fusermount3','zypak-helper','zypak-sandbox'}\nprocs, wrap = [], []\nfor e in os.scandir('/proc'):\n    if not e.name.isdigit(): continue\n    pid = e.name\n    try:\n        with open(f'/proc/{pid}/cmdline', 'rb') as f: raw = f.read()\n        if not raw:\n            with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n            ap = s[s.rfind(')')+2:].split()\n            if ap and ap[0] == 'Z': wrap.append(pid)\n            continue\n        cmd = raw.replace(b'\\x00', b' ').decode('utf-8', 'ignore')\n        exe = cmd.split(None, 1)[0].lower() if cmd.strip() else ''\n        base = exe.rsplit('/', 1)[-1]\n        if base in wrappers or base.startswith('glycin-'):\n            wrap.append(pid)\n            continue\n        if not ('/zen/' in exe or base.startswith('zen') or base in names): continue\n        with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n        ap = s[s.rfind(')')+2:].split()\n        if len(ap) < 22: continue\n        pss = int(ap[21]) * 4\n        try:\n            with open(f'/proc/{pid}/smaps_rollup', 'r') as f:\n                for line in f:\n                    if line.startswith('Pss:'):\n                        pss = int(line.split()[1]); break\n        except OSError: pass\n        procs.append(f'{pid} {int(ap[1])} {int(ap[11])+int(ap[12])} {pss} {cmd}')\n    except (OSError, ValueError): continue\nprint('WRAPPERS:' + ','.join(wrap))\nif procs: print('\\n'.join(procs))\" 2>/dev/null || true");
+            var baseList = Object.keys(root.cachedDesktopApps || {}).filter(function(k) { return /^[a-z0-9._+-]+$/.test(k); }).join(",");
+            connectSource("python3 -c \"import os\nnames = {'firefox','firefox-bin','chrome','google-chrome','chromium','brave','brave-browser'}\nwrappers = {'bwrap','srt-bwrap','xdg-dbus-proxy','firejail','dwarfs','fusermount','fusermount3','zypak-helper','zypak-sandbox'}\ndesk = set('" + baseList + "'.split(',')) - {''}\nprocs, app_procs, wrap = [], [], []\nfor e in os.scandir('/proc'):\n    if not e.name.isdigit(): continue\n    pid = e.name\n    try:\n        with open(f'/proc/{pid}/cmdline', 'rb') as f: raw = f.read()\n        if not raw:\n            with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n            ap = s[s.rfind(')')+2:].split()\n            if ap and ap[0] == 'Z': wrap.append(pid)\n            continue\n        cmd = raw.replace(b'\\x00', b' ').decode('utf-8', 'ignore')\n        exe = cmd.split(None, 1)[0].lower() if cmd.strip() else ''\n        base = exe.rsplit('/', 1)[-1]\n        if base in wrappers or base.startswith('glycin-'):\n            wrap.append(pid)\n            continue\n        is_browser = ('/zen/' in exe or base.startswith('zen') or base in names)\n        is_desk = (not is_browser and base in desk)\n        if not (is_browser or is_desk): continue\n        with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n        ap = s[s.rfind(')')+2:].split()\n        if len(ap) < 22: continue\n        pss = int(ap[21]) * 4\n        try:\n            with open(f'/proc/{pid}/smaps_rollup', 'r') as f:\n                for line in f:\n                    if line.startswith('Pss:'):\n                        pss = int(line.split()[1]); break\n        except OSError: pass\n        if is_browser:\n            procs.append(f'{pid} {int(ap[1])} {int(ap[11])+int(ap[12])} {pss} {cmd}')\n        else:\n            app_procs.append(f'APP:{pid} {int(ap[1])} {int(ap[11])+int(ap[12])} {pss} {base}')\n    except (OSError, ValueError): continue\nprint('WRAPPERS:' + ','.join(wrap))\nif app_procs: print('\\n'.join(app_procs))\nif procs: print('\\n'.join(procs))\" 2>/dev/null || true");
         }
 
         engine: "executable"
