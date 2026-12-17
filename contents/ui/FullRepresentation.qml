@@ -1339,7 +1339,7 @@ Item {
         Rectangle {
             anchors.fill: parent
             color: Kirigami.Theme.highlightColor
-            opacity: mouseArea.containsMouse ? 0.12 : 0
+            opacity: mouseArea.pressed ? 0.22 : (mouseArea.containsMouse ? 0.14 : 0)
             radius: 4
 
             Behavior on opacity {
@@ -1370,14 +1370,15 @@ Item {
 
                 QQC2.Label {
                     text: label
-                    color: mouseArea.containsMouse ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
+                    color: Kirigami.Theme.textColor
                     font.bold: true
                     font.pointSize: Kirigami.Theme.defaultFont.pointSize * 0.95
                 }
 
                 QQC2.Label {
                     text: (root.sortColumn === col) ? (root.sortAscending ? "▲" : "▼") : ""
-                    color: (root.sortColumn === col) ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
+                    color: Kirigami.Theme.textColor
+                    opacity: 0.9
                     font.pointSize: Kirigami.Theme.defaultFont.pointSize * 0.8
                     visible: root.sortColumn === col
                 }
