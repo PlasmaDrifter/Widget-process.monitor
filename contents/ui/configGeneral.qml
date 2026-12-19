@@ -3,29 +3,56 @@ import QtQuick.Controls as QQC2
 import QtQuick.Dialogs
 import QtQuick.Layouts
 import org.kde.iconthemes as KIconThemes
+import org.kde.kcmutils as KCM
 import org.kde.kirigami as Kirigami
 
-Kirigami.FormLayout {
+KCM.SimpleKCM {
     id: page
 
     property alias cfg_refreshInterval: refreshSpin.value
+    property int cfg_refreshIntervalDefault: 3
     property alias cfg_colorizeIcon: colorizeCheck.checked
+    property bool cfg_colorizeIconDefault: false
     property alias cfg_iconSize: iconSizeSpin.value
+    property int cfg_iconSizeDefault: 22
     property alias cfg_systemUptimeDisplay: uptimeDisplayCombo.currentIndex
+    property int cfg_systemUptimeDisplayDefault: 2
     property alias cfg_useCustomInfoColor: customInfoColorCheck.checked
+    property bool cfg_useCustomInfoColorDefault: false
     property alias cfg_uptimeValueColor: uptimeColorRow.colorValue
+    property string cfg_uptimeValueColorDefault: "#3daee9"
     property alias cfg_tempColorByThreshold: tempThresholdCheck.checked
+    property bool cfg_tempColorByThresholdDefault: true
     property alias cfg_tempWarmThreshold: warmThresholdSpin.value
+    property int cfg_tempWarmThresholdDefault: 65
     property alias cfg_tempHotThreshold: hotThresholdSpin.value
+    property int cfg_tempHotThresholdDefault: 80
     property alias cfg_useCustomTempColors: customTempColorsCheck.checked
+    property bool cfg_useCustomTempColorsDefault: false
     property alias cfg_tempCoolColor: coolColorRow.colorValue
+    property string cfg_tempCoolColorDefault: "#27ae60"
     property alias cfg_tempWarmColor: warmColorRow.colorValue
+    property string cfg_tempWarmColorDefault: "#f67400"
     property alias cfg_tempHotColor: hotColorRow.colorValue
+    property string cfg_tempHotColorDefault: "#da4453"
     // cfg_baseIconColor and cfg_iconName are handled manually below since
     // they need custom widgets (icon picker button, color swatch/dialog)
     // that plain aliases can't express.
     property string cfg_baseIconColor: "#c73aa8"
-    property string cfg_iconName: "ksysguard"
+    property string cfg_baseIconColorDefault: "#c73aa8"
+    property string cfg_iconName: "utilities-system-monitor"
+    property string cfg_iconNameDefault: "utilities-system-monitor"
+
+    Component.onCompleted: {
+        if (warmThresholdSpin.value >= hotThresholdSpin.value) {
+            if (warmThresholdSpin.value < hotThresholdSpin.to)
+                hotThresholdSpin.value = Math.min(hotThresholdSpin.to, warmThresholdSpin.value + 1);
+            else
+                warmThresholdSpin.value = Math.max(warmThresholdSpin.from, hotThresholdSpin.value - 1);
+        }
+    }
+
+    Kirigami.FormLayout {
 
     component InfoColorRow: RowLayout {
         id: colorRow
@@ -82,7 +109,15 @@ Kirigami.FormLayout {
         spacing: Kirigami.Units.smallSpacing
 
         QQC2.Button {
-            icon.name: page.cfg_iconName.length > 0 ? page.cfg_iconName : "ksysguard"
+            readonly property string effectiveIcon: page.cfg_iconName.length > 0 ? page.cfg_iconName : "utilities-system-monitor"
+            readonly property bool isBundledSvg: effectiveIcon.endsWith(".svg") && !effectiveIcon.includes("/")
+            readonly property bool isIconUri: effectiveIcon.indexOf(":/") !== -1
+            readonly property bool isAbsPath: effectiveIcon.startsWith("/")
+
+            icon.name: (!isBundledSvg && !isIconUri && !isAbsPath) ? effectiveIcon : ""
+            icon.source: isBundledSvg
+                ? Qt.resolvedUrl("../icons/" + effectiveIcon)
+                : (isIconUri ? effectiveIcon : (isAbsPath ? ("file://" + effectiveIcon) : ""))
             text: i18n("Choose Icon…")
             onClicked: iconDialog.open()
         }
@@ -91,7 +126,7 @@ Kirigami.FormLayout {
             icon.name: "edit-clear"
             text: i18n("Reset to default")
             display: QQC2.AbstractButton.IconOnly
-            onClicked: page.cfg_iconName = "ksysguard"
+            onClicked: page.cfg_iconName = "utilities-system-monitor"
             QQC2.ToolTip.text: text
             QQC2.ToolTip.visible: hovered
         }
@@ -126,7 +161,11 @@ Kirigami.FormLayout {
             return value + " px";
         }
         valueFromText: function(text, locale) {
-            return parseInt(text, 10);
+            var parsed = parseInt(text, 10);
+            if (isNaN(parsed))
+                return iconSizeSpin.value;
+
+            return Math.max(iconSizeSpin.from, Math.min(iconSizeSpin.to, parsed));
         }
     }
 
@@ -283,6 +322,8 @@ Kirigami.FormLayout {
         defaultColor: "#da4453"
         dialogTitle: i18n("Choose Hot Temperature Color")
         enabled: tempThresholdCheck.checked && customTempColorsCheck.checked
+    }
+
     }
 
 }

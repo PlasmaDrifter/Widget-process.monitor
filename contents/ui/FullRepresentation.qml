@@ -27,22 +27,31 @@ Item {
         var hardMax = Math.floor(Math.min(aH, sH * 0.95) - Kirigami.Units.gridUnit * 2);
         return Math.max(marginsH + headerH + rowH * 4, hardMax);
     }
+    readonly property bool showTopInfoBar: root.cpuTempStr !== "" || root.gpuTempStr !== ""
+    readonly property bool showBottomStatusBar: root.uptimeDisplayMode === 2 && root.systemUptimeStr !== ""
     // While the model is loading rows is empty; use a tall enough fallback
     // so Plasma never caches a 1-row height.  Once data arrives we snap to
     // the exact count.  Updating minimumHeight and maximumHeight in valid
     // min <= max order forces Plasma to respect dynamic counts without races.
     readonly property int popupHeight: {
         var rawH;
-        if (rows.length === 0) {
+        if (rowsModel.count === 0) {
             rawH = Kirigami.Units.gridUnit * 20;
         } else {
-            rawH = marginsH + headerH + rows.length * rowH;
-            if ((root.uptimeDisplayMode !== 0 && root.systemUptimeStr !== "") || root.cpuTempStr !== "" || root.gpuTempStr !== "") {
-                var infoH = Kirigami.Units.gridUnit * 1.5;
+            rawH = marginsH + headerH + rowsModel.count * rowH;
+            if (root.showTopInfoBar) {
+                var topH = Kirigami.Units.gridUnit * 1.5;
                 if (typeof topInfoRow !== "undefined" && topInfoRow && topInfoRow.implicitHeight > 0)
-                    infoH = Math.max(infoH, Math.ceil(topInfoRow.implicitHeight) + Kirigami.Units.largeSpacing);
+                    topH = Math.max(topH, Math.ceil(topInfoRow.implicitHeight) + Kirigami.Units.largeSpacing);
 
-                rawH += Math.ceil(infoH);
+                rawH += Math.ceil(topH);
+            }
+            if (root.showBottomStatusBar) {
+                var botH = Kirigami.Units.gridUnit * 1.5;
+                if (typeof bottomStatusBar !== "undefined" && bottomStatusBar && bottomStatusBar.implicitHeight > 0)
+                    botH = Math.max(botH, Math.ceil(bottomStatusBar.implicitHeight) + Kirigami.Units.largeSpacing);
+
+                rawH += Math.ceil(botH);
             }
         }
         return maxPopupHeight > 0 ? Math.min(rawH, maxPopupHeight) : rawH;
@@ -61,20 +70,25 @@ Item {
     readonly property bool isWindowVisible: root.Window.window ? root.Window.window.visible : false
     property string sortColumn: "cpu"
     property bool sortAscending: false
-    property var rows: []
+    property var rowPidsById: ({})
     property var vmRows: []
     property var browserProfileRows: []
     property var cachedDesktopIcons: ({})
     property var cachedDesktopApps: ({})
     property var standaloneProcs: ({})
     property var prevCpuTicks: ({})
+    property var prevVmTicks: ({})
+    property var pssCache: ({})
     property var wrapperOnlyPids: ({})
     property bool wrapperPidsLoaded: false
     property real lastCpuPollTime: 0
+    property real lastVmPollTime: 0
+    property real lastPssPollTime: 0
     property bool desktopIconsLoaded: false
     property bool firstUpdatePending: false
     property int heightReconcileAttempts: 0
     property int measuredRowH: 0
+    readonly property string rowMetricSignature: Kirigami.Theme.defaultFont.family + "|" + Kirigami.Theme.defaultFont.pointSize + "|" + Kirigami.Theme.defaultFont.pixelSize + "|" + Kirigami.Units.iconSizes.small
     property string systemUptimeStr: ""
     property string cpuTempStr: ""
     property string gpuTempStr: ""
@@ -160,13 +174,13 @@ Item {
         var unit = (match[2] || "b").toLowerCase();
         var multiplier = 1;
         if (unit.indexOf("t") >= 0)
-            multiplier = 1e+12;
+            multiplier = 1024 * 1024 * 1024 * 1024;
         else if (unit.indexOf("g") >= 0)
-            multiplier = 1e+09;
+            multiplier = 1024 * 1024 * 1024;
         else if (unit.indexOf("m") >= 0)
-            multiplier = 1e+06;
+            multiplier = 1024 * 1024;
         else if (unit.indexOf("k") >= 0)
-            multiplier = 1000;
+            multiplier = 1024;
         return num * multiplier;
     }
 
@@ -226,12 +240,21 @@ Item {
         if (root.browserProfileRows && root.browserProfileRows.length > 0) {
             for (var b = 0; b < root.browserProfileRows.length; b++) {
                 var bRow = root.browserProfileRows[b];
-                bRow.iconName = root.resolveBrowserIcon(bRow.appTitle, bRow.wmClass, bRow.profName, bRow.defaultIcon || bRow.iconName);
-                out.push(bRow);
+                var resolvedIcon = root.resolveBrowserIcon(bRow.appTitle, bRow.wmClass, bRow.profName, bRow.defaultIcon || bRow.iconName);
+                out.push({
+                    "rowId": bRow.rowId,
+                    "appName": bRow.appName,
+                    "iconName": resolvedIcon,
+                    "cpuFmt": bRow.cpuFmt,
+                    "cpuRaw": bRow.cpuRaw,
+                    "memFmt": bRow.memFmt,
+                    "memVal": bRow.memVal,
+                    "pids": bRow.pids
+                });
                 if (bRow.appTitle) {
                     var tLower = bRow.appTitle.toLowerCase();
                     handledBrowserTitles[tLower] = true;
-                    if (tLower.indexOf("zen") !== -1)
+                    if (tLower === "zen")
                         handledBrowserTitles["zen"] = true;
 
                     if (tLower.indexOf("firefox") !== -1)
@@ -338,6 +361,7 @@ Item {
                     var adjCpu = Math.max(0, scaledVal - splitCpuTotal);
                     var adjMemVal = Math.max(0, root.parseMemoryBytes(memFmt) - splitMemTotal);
                     out.push({
+                        "rowId": "app:" + appLower,
                         "appName": appName,
                         "iconName": iconName,
                         "cpuFmt": adjCpu.toFixed(1) + "%",
@@ -351,6 +375,7 @@ Item {
                 for (var sg = 0; sg < sgKeys.length; sg++) {
                     var grp = splitGroups[sgKeys[sg]];
                     out.push({
+                        "rowId": "app:" + grp.appName.toLowerCase(),
                         "appName": grp.appName,
                         "iconName": grp.iconName,
                         "cpuFmt": grp.cpuRaw.toFixed(1) + "%",
@@ -362,6 +387,7 @@ Item {
                 }
             } else {
                 out.push({
+                    "rowId": "app:" + appLower,
                     "appName": appName,
                     "iconName": iconName,
                     "cpuFmt": scaledVal.toFixed(1) + "%",
@@ -385,255 +411,308 @@ Item {
                 res = a.memVal - b.memVal;
             return root.sortAscending ? res : -res;
         });
-        root.rows = out;
+
+        var seenIds = {};
+        var nextPidsById = {};
+        var targetIds = {};
+        for (var u = 0; u < out.length; u++) {
+            var baseId = out[u].rowId || ("app:" + (out[u].appName || "").toLowerCase());
+            var count = seenIds[baseId] || 0;
+            seenIds[baseId] = count + 1;
+            var uniqueId = count === 0 ? baseId : (baseId + "#" + count);
+            out[u].rowId = uniqueId;
+            targetIds[uniqueId] = true;
+            nextPidsById[uniqueId] = out[u].pids || [];
+        }
+        root.rowPidsById = nextPidsById;
+
+        for (var r = rowsModel.count - 1; r >= 0; r--) {
+            if (!targetIds[rowsModel.get(r).rowId])
+                rowsModel.remove(r);
+        }
+        for (var idx = 0; idx < out.length; idx++) {
+            var item = out[idx];
+            var foundIdx = -1;
+            for (var s = idx; s < rowsModel.count; s++) {
+                if (rowsModel.get(s).rowId === item.rowId) {
+                    foundIdx = s;
+                    break;
+                }
+            }
+            var pidCount = item.pids ? item.pids.length : 0;
+            if (foundIdx === -1) {
+                rowsModel.insert(idx, {
+                    "rowId": item.rowId,
+                    "appName": item.appName,
+                    "iconName": item.iconName,
+                    "cpuFmt": item.cpuFmt,
+                    "cpuRaw": item.cpuRaw,
+                    "memFmt": item.memFmt,
+                    "memVal": item.memVal,
+                    "pidCount": pidCount
+                });
+            } else {
+                if (foundIdx !== idx)
+                    rowsModel.move(foundIdx, idx, 1);
+
+                var cur = rowsModel.get(idx);
+                if (cur.appName !== item.appName)
+                    rowsModel.setProperty(idx, "appName", item.appName);
+                if (cur.iconName !== item.iconName)
+                    rowsModel.setProperty(idx, "iconName", item.iconName);
+                if (cur.cpuFmt !== item.cpuFmt)
+                    rowsModel.setProperty(idx, "cpuFmt", item.cpuFmt);
+                if (cur.cpuRaw !== item.cpuRaw)
+                    rowsModel.setProperty(idx, "cpuRaw", item.cpuRaw);
+                if (cur.memFmt !== item.memFmt)
+                    rowsModel.setProperty(idx, "memFmt", item.memFmt);
+                if (cur.memVal !== item.memVal)
+                    rowsModel.setProperty(idx, "memVal", item.memVal);
+                if (cur.pidCount !== pidCount)
+                    rowsModel.setProperty(idx, "pidCount", pidCount);
+            }
+        }
     }
 
     function parseVMs(stdout) {
-        var lines = stdout.trim().split("\n");
+        if (!root.isWindowVisible)
+            return;
+
+        var raw = (stdout || "").trim();
+        if (!raw) {
+            root.vmRows = [];
+            root.prevVmTicks = ({});
+            root.lastVmPollTime = Date.now();
+            root.rebuildRows();
+            return;
+        }
+        var payload = null;
+        try {
+            payload = JSON.parse(raw);
+        } catch (e) {
+            return;
+        }
+        if (!payload || !Array.isArray(payload.vms))
+            return;
+
+        var now = Date.now();
+        var dt = root.lastVmPollTime > 0 ? Math.max(0.1, (now - root.lastVmPollTime) / 1000) : 0;
+        var clkTck = (payload.clkTck && payload.clkTck > 0) ? payload.clkTck : 100;
+        var nextVmTicks = {};
         var temp = [];
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i].trim();
-            if (!line)
-                continue;
-
-            if (line.indexOf("WRAPPERS:") === 0) {
-                var wrapStr = line.substring(9).trim();
-                var nextWrappers = {
-                };
-                if (wrapStr.length > 0) {
-                    var wrapParts = wrapStr.split(",");
-                    for (var w = 0; w < wrapParts.length; w++) {
-                        if (wrapParts[w])
-                            nextWrappers[wrapParts[w]] = true;
-                    }
-                }
-                root.wrapperOnlyPids = nextWrappers;
-                root.wrapperPidsLoaded = true;
-                continue;
+        for (var i = 0; i < payload.vms.length; i++) {
+            var vm = payload.vms[i];
+            var pid = parseInt(vm.pid, 10);
+            var ticks = Number(vm.ticks) || 0;
+            var rssKb = Number(vm.rssKb) || 0;
+            var vmName = String(vm.name || "QEMU VM");
+            nextVmTicks[pid] = ticks;
+            var scaledCpu = 0;
+            if (dt > 0 && root.prevVmTicks && root.prevVmTicks[pid] !== undefined) {
+                var tickDelta = Math.max(0, ticks - root.prevVmTicks[pid]);
+                var cpuInst = (tickDelta / clkTck) / dt * 100;
+                scaledCpu = cpuInst / root.cpuCoreCount;
+                if (isNaN(scaledCpu) || !isFinite(scaledCpu))
+                    scaledCpu = 0;
             }
-
-            if (line.indexOf("APP:") === 0) {
-                var appParts = line.substring(4).trim().split(/\s+/);
-                if (appParts.length >= 5) {
-                    var apPid = parseInt(appParts[0]);
-                    var apPpid = parseInt(appParts[1]);
-                    var apTimes = parseInt(appParts[2]) || 0;
-                    var apRssKb = parseFloat(appParts[3]) || 0;
-                    var apBase = appParts.slice(4).join(" ").toLowerCase();
-                    var apPrev = (root.prevCpuTicks && root.prevCpuTicks[apPid] !== undefined) ? root.prevCpuTicks[apPid] : apTimes;
-                    var apDelta = Math.max(0, apTimes - apPrev);
-                    var apCpuInst = (apDelta / 100) / dt * 100;
-                    var apScaledCpu = apCpuInst / root.cpuCoreCount;
-                    if (isNaN(apScaledCpu) || !isFinite(apScaledCpu))
-                        apScaledCpu = 0;
-
-                    nextCpuTicks[apPid] = apTimes;
-                    nextStandaloneProcs[apPid] = {
-                        "pid": apPid,
-                        "ppid": apPpid,
-                        "base": apBase,
-                        "cpuRaw": apScaledCpu,
-                        "memVal": apRssKb * 1024
-                    };
-                }
-                continue;
-            }
-
-            var parts = line.split(/\s+/);
-            if (parts.length < 4)
-                continue;
-
-            var pid = parseInt(parts[0]);
-            var cpuRaw = parseFloat(parts[1]);
-            var rssKb = parseFloat(parts[2]);
-            var cmd = parts.slice(3).join(" ");
-            var vmName = "QEMU VM";
-            var match = cmd.match(/guest=([^,]+)/);
-            if (match) {
-                vmName = match[1];
-            } else {
-                match = cmd.match(/-name\s+([^\s,]+)/);
-                if (match)
-                    vmName = match[1];
-
-            }
-            var scaledCpu = cpuRaw / root.cpuCoreCount;
-            if (isNaN(scaledCpu) || !isFinite(scaledCpu))
-                scaledCpu = 0;
-
-            var memGb = rssKb / (1024 * 1024);
-            var memFmt = memGb >= 1 ? memGb.toFixed(1) + " GiB" : (rssKb / 1024).toFixed(0) + " MiB";
+            var memVal = rssKb * 1024;
             temp.push({
+                "rowId": "vm:" + vmName.toLowerCase(),
                 "appName": vmName + " (VM)",
                 "iconName": "virt-manager",
                 "cpuFmt": scaledCpu.toFixed(1) + "%",
                 "cpuRaw": scaledCpu,
-                "memFmt": memFmt,
-                "memVal": rssKb * 1024,
+                "memFmt": root.formatMemoryBytes(memVal),
+                "memVal": memVal,
                 "pids": [pid]
             });
         }
+        root.prevVmTicks = nextVmTicks;
+        root.lastVmPollTime = now;
         root.vmRows = temp;
         root.rebuildRows();
     }
 
     function parseBrowserProfiles(stdout) {
-        if (!stdout) {
+        if (!root.isWindowVisible)
+            return;
+
+        var raw = (stdout || "").trim();
+        if (!raw) {
             root.browserProfileRows = [];
             root.standaloneProcs = ({});
             root.rebuildRows();
-            return ;
+            return;
         }
-        var psOutput = stdout;
+        var payload = null;
+        try {
+            payload = JSON.parse(raw);
+        } catch (e) {
+            return;
+        }
+        if (!payload || typeof payload !== "object")
+            return;
+
         var now = Date.now();
-        var dt = root.lastCpuPollTime > 0 ? Math.max(0.1, (now - root.lastCpuPollTime) / 1000) : 1;
-        var nextCpuTicks = {
-        };
-        var nextStandaloneProcs = {
-        };
-        var lines = psOutput.trim().split("\n");
-        var profiles = {
-        };
-        var pidToProfKey = {
-        };
+        var dt = root.lastCpuPollTime > 0 ? Math.max(0.1, (now - root.lastCpuPollTime) / 1000) : 0;
+        var clkTck = (payload.clkTck && payload.clkTck > 0) ? payload.clkTck : 100;
+        var needPss = Boolean(payload.needPss);
+        var nextCpuTicks = {};
+        var nextStandaloneProcs = {};
+        var nextPssCache = {};
+        var nextWrappers = {};
+
+        var wrapList = Array.isArray(payload.wrappers) ? payload.wrappers : [];
+        for (var w = 0; w < wrapList.length; w++) {
+            if (wrapList[w])
+                nextWrappers[String(wrapList[w])] = true;
+        }
+        root.wrapperOnlyPids = nextWrappers;
+        root.wrapperPidsLoaded = true;
+
+        function resolveMemKb(pid, startT, rssKb, pssKb) {
+            if (pssKb >= 0) {
+                nextPssCache[pid] = { "pss": pssKb, "start": startT };
+                return pssKb;
+            }
+            var cached = root.pssCache ? root.pssCache[pid] : null;
+            if (cached && cached.start === startT) {
+                nextPssCache[pid] = cached;
+                return cached.pss;
+            }
+            return rssKb;
+        }
+
+        var appList = Array.isArray(payload.apps) ? payload.apps : [];
+        for (var a = 0; a < appList.length; a++) {
+            var ap = appList[a];
+            if (!Array.isArray(ap) || ap.length < 7)
+                continue;
+
+            var apPid = parseInt(ap[0], 10);
+            var apPpid = parseInt(ap[1], 10);
+            var apTimes = Number(ap[2]) || 0;
+            var apStart = String(ap[3]);
+            var apRssKb = Number(ap[4]) || 0;
+            var apPssKb = Number(ap[5]);
+            var apBase = String(ap[6]).toLowerCase();
+            var apMemKb = resolveMemKb(apPid, apStart, apRssKb, apPssKb);
+            var apScaledCpu = 0;
+            if (dt > 0 && root.prevCpuTicks && root.prevCpuTicks[apPid] !== undefined) {
+                var apDelta = Math.max(0, apTimes - root.prevCpuTicks[apPid]);
+                var apCpuInst = (apDelta / clkTck) / dt * 100;
+                apScaledCpu = apCpuInst / root.cpuCoreCount;
+                if (isNaN(apScaledCpu) || !isFinite(apScaledCpu))
+                    apScaledCpu = 0;
+            }
+            nextCpuTicks[apPid] = apTimes;
+            nextStandaloneProcs[apPid] = {
+                "pid": apPid,
+                "ppid": apPpid,
+                "base": apBase,
+                "cpuRaw": apScaledCpu,
+                "memVal": apMemKb * 1024
+            };
+        }
+
+        var profiles = {};
+        var pidToProfKey = {};
         var children = [];
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i].trim();
-            if (!line)
+        var browserList = Array.isArray(payload.browsers) ? payload.browsers : [];
+        for (var i = 0; i < browserList.length; i++) {
+            var bp = browserList[i];
+            if (!Array.isArray(bp) || bp.length < 12)
                 continue;
 
-            if (line.indexOf("WRAPPERS:") === 0) {
-                var wrapStr = line.substring(9).trim();
-                var nextWrappers = {
-                };
-                if (wrapStr.length > 0) {
-                    var wrapParts = wrapStr.split(",");
-                    for (var w = 0; w < wrapParts.length; w++) {
-                        if (wrapParts[w])
-                            nextWrappers[wrapParts[w]] = true;
-                    }
-                }
-                root.wrapperOnlyPids = nextWrappers;
-                root.wrapperPidsLoaded = true;
-                continue;
+            var pid = parseInt(bp[0], 10);
+            var ppid = parseInt(bp[1], 10);
+            var times = Number(bp[2]) || 0;
+            var startT = String(bp[3]);
+            var rssKb = Number(bp[4]) || 0;
+            var pssKb = Number(bp[5]);
+            var exe = String(bp[6] || "").toLowerCase();
+            var isChild = Boolean(bp[7]);
+            var parentArg = parseInt(bp[8], 10) || 0;
+            var nameArg = String(bp[9] || "");
+            var pArg = String(bp[10] || "");
+            var profArg = String(bp[11] || "");
+
+            var memKb = resolveMemKb(pid, startT, rssKb, pssKb);
+            var cpuInst = 0;
+            if (dt > 0 && root.prevCpuTicks && root.prevCpuTicks[pid] !== undefined) {
+                var tickDelta = Math.max(0, times - root.prevCpuTicks[pid]);
+                cpuInst = (tickDelta / clkTck) / dt * 100;
             }
-
-            if (line.indexOf("APP:") === 0) {
-                var appParts = line.substring(4).trim().split(/\s+/);
-                if (appParts.length >= 5) {
-                    var apPid = parseInt(appParts[0]);
-                    var apPpid = parseInt(appParts[1]);
-                    var apTimes = parseInt(appParts[2]) || 0;
-                    var apRssKb = parseFloat(appParts[3]) || 0;
-                    var apBase = appParts.slice(4).join(" ").toLowerCase();
-                    var apPrev = (root.prevCpuTicks && root.prevCpuTicks[apPid] !== undefined) ? root.prevCpuTicks[apPid] : apTimes;
-                    var apDelta = Math.max(0, apTimes - apPrev);
-                    var apCpuInst = (apDelta / 100) / dt * 100;
-                    var apScaledCpu = apCpuInst / root.cpuCoreCount;
-                    if (isNaN(apScaledCpu) || !isFinite(apScaledCpu))
-                        apScaledCpu = 0;
-
-                    nextCpuTicks[apPid] = apTimes;
-                    nextStandaloneProcs[apPid] = {
-                        "pid": apPid,
-                        "ppid": apPpid,
-                        "base": apBase,
-                        "cpuRaw": apScaledCpu,
-                        "memVal": apRssKb * 1024
-                    };
-                }
-                continue;
-            }
-
-            var parts = line.split(/\s+/);
-            if (parts.length < 5)
-                continue;
-
-            var pid = parseInt(parts[0]);
-            var ppid = parseInt(parts[1]);
-            var times = parseInt(parts[2]) || 0;
-            var rssKb = parseFloat(parts[3]) || 0;
-            var argStr = parts.slice(4).join(" ");
-            // Compute real-time instantaneous CPU utilization for this process
-            var prevTicks = (root.prevCpuTicks && root.prevCpuTicks[pid] !== undefined) ? root.prevCpuTicks[pid] : times;
-            var tickDelta = Math.max(0, times - prevTicks);
-            var cpuInst = (tickDelta / 100) / dt * 100;
             nextCpuTicks[pid] = times;
-            if (argStr.indexOf("-contentproc") === -1 && argStr.indexOf("--type=") === -1) {
+
+            if (!isChild) {
                 var profName = "Default";
                 var wmClass = "";
-                var m = argStr.match(/--name\s+([^\s]+)/);
-                if (m) {
-                    profName = m[1];
-                    wmClass = m[1];
-                } else {
-                    m = argStr.match(/-P\s+([^\s]+)/);
-                    if (m) {
-                        profName = m[1];
-                    } else {
-                        m = argStr.match(/-profile\s+([^\s]+)/);
-                        if (m) {
-                            var pPath = m[1].replace(/\/+$/, '');
-                            var lastSlash = pPath.lastIndexOf("/");
-                            profName = lastSlash >= 0 ? pPath.substring(lastSlash + 1) : pPath;
-                        }
-                    }
+                if (nameArg) {
+                    profName = nameArg;
+                    wmClass = nameArg;
+                } else if (pArg) {
+                    profName = pArg;
+                } else if (profArg) {
+                    var pPath = profArg.replace(/\/+$/, "");
+                    var lastSlash = pPath.lastIndexOf("/");
+                    profName = lastSlash >= 0 ? pPath.substring(lastSlash + 1) : pPath;
                 }
                 var appTitle = "Zen";
                 var defaultIcon = "zen-browser";
-                var exeName = (argStr.split(/\s+/)[0] || "").toLowerCase();
-                if (exeName.indexOf("firefox") !== -1) {
+                var exeBase = exe.substring(exe.lastIndexOf("/") + 1);
+                if (exeBase.indexOf("firefox") !== -1) {
                     appTitle = "Firefox";
                     defaultIcon = "firefox";
-                } else if (exeName.indexOf("chrome") !== -1 || exeName.indexOf("chromium") !== -1) {
+                } else if (exeBase.indexOf("chrome") !== -1 || exeBase.indexOf("chromium") !== -1) {
                     appTitle = "Chrome";
                     defaultIcon = "google-chrome";
-                } else if (exeName.indexOf("brave") !== -1) {
+                } else if (exeBase.indexOf("brave") !== -1) {
                     appTitle = "Brave";
                     defaultIcon = "brave-browser";
                 }
                 var iconName = root.resolveBrowserIcon(appTitle, wmClass, profName, defaultIcon);
                 var profKey = (appTitle + ":" + profName).toLowerCase();
-                if (!profiles[profKey])
+                if (!profiles[profKey]) {
                     profiles[profKey] = {
-                    "appName": appTitle + " (" + profName + ")",
-                    "iconName": iconName,
-                    "defaultIcon": defaultIcon,
-                    "wmClass": wmClass,
-                    "profName": profName,
-                    "cpuRaw": 0,
-                    "rssKb": 0,
-                    "pids": [],
-                    "appTitle": appTitle
-                };
-
+                        "rowId": "browser:" + profKey,
+                        "appName": appTitle + " (" + profName + ")",
+                        "iconName": iconName,
+                        "defaultIcon": defaultIcon,
+                        "wmClass": wmClass,
+                        "profName": profName,
+                        "cpuRaw": 0,
+                        "memKb": 0,
+                        "pids": [],
+                        "appTitle": appTitle
+                    };
+                }
                 profiles[profKey].cpuRaw += cpuInst;
-                profiles[profKey].rssKb += rssKb;
+                profiles[profKey].memKb += memKb;
                 profiles[profKey].pids.push(pid);
                 pidToProfKey[pid] = profKey;
             } else {
-                var parentArg = null;
-                var pm = argStr.match(/-parentPid\s+(\d+)/);
-                if (pm)
-                    parentArg = parseInt(pm[1]);
-
                 children.push({
                     "pid": pid,
                     "ppid": ppid,
-                    "parentArg": parentArg,
+                    "parentArg": parentArg > 0 ? parentArg : null,
                     "cpu": cpuInst,
-                    "rssKb": rssKb
+                    "memKb": memKb
                 });
             }
         }
         root.prevCpuTicks = nextCpuTicks;
         root.lastCpuPollTime = now;
+        root.pssCache = nextPssCache;
+        if (needPss)
+            root.lastPssPollTime = now;
+
         for (var j = 0; j < children.length; j++) {
             var c = children[j];
             var matchedKey = (c.parentArg && pidToProfKey[c.parentArg]) ? pidToProfKey[c.parentArg] : (pidToProfKey[c.ppid] ? pidToProfKey[c.ppid] : null);
             if (matchedKey && profiles[matchedKey]) {
                 profiles[matchedKey].cpuRaw += c.cpu;
-                profiles[matchedKey].rssKb += c.rssKb;
+                profiles[matchedKey].memKb += c.memKb;
                 profiles[matchedKey].pids.push(c.pid);
             }
         }
@@ -645,9 +724,9 @@ Item {
             if (isNaN(scaledCpu) || !isFinite(scaledCpu))
                 scaledCpu = 0;
 
-            var memGb = pObj.rssKb / (1024 * 1024);
-            var memFmt = memGb >= 1 ? memGb.toFixed(1) + " GiB" : (pObj.rssKb / 1024).toFixed(0) + " MiB";
+            var memVal = pObj.memKb * 1024;
             temp.push({
+                "rowId": pObj.rowId,
                 "appName": pObj.appName,
                 "iconName": pObj.iconName,
                 "defaultIcon": pObj.defaultIcon,
@@ -655,8 +734,8 @@ Item {
                 "profName": pObj.profName,
                 "cpuFmt": scaledCpu.toFixed(1) + "%",
                 "cpuRaw": scaledCpu,
-                "memFmt": memFmt,
-                "memVal": pObj.rssKb * 1024,
+                "memFmt": root.formatMemoryBytes(memVal),
+                "memVal": memVal,
                 "pids": pObj.pids,
                 "isBrowserProfile": true,
                 "appTitle": pObj.appTitle
@@ -696,16 +775,18 @@ Item {
         if (root.isWindowVisible && popupHeight > 0 && Math.abs(height - popupHeight) > 2)
             heightReconcileTimer.restart();
     }
-    function triggerRefresh() {
+    function triggerRefresh(skipBrowserProfiles) {
         if (!root.isWindowVisible)
             return;
 
         systemInfoSource.fetch();
         vmSource.fetchVMs();
-        browserProfileSource.fetchBrowserProfiles();
+        if (!skipBrowserProfiles)
+            browserProfileSource.fetchBrowserProfiles();
         root.rebuildRows();
     }
 
+    onRowMetricSignatureChanged: root.measuredRowH = 0
     onUptimeDisplayModeChanged: {
         if (uptimeDisplayMode === 0)
             root.systemUptimeStr = "";
@@ -715,33 +796,53 @@ Item {
     onIsWindowVisibleChanged: {
         if (isWindowVisible) {
             root.heightReconcileAttempts = 0;
+            root.measuredRowH = 0;
             syncPopupHeight();
             heightReconcileTimer.restart();
-            if (!desktopIconsLoaded)
-                desktopIconSource.fetchIcons();
             firstUpdatePending = true;
-            triggerRefresh();
+            if (!desktopIconsLoaded) {
+                desktopIconSource.fetchIcons();
+                triggerRefresh(true);
+            } else {
+                triggerRefresh(false);
+            }
         } else {
             heightReconcileTimer.stop();
             firstUpdatePending = false;
             structuralTimer.stop();
             dataUpdateTimer.stop();
+            systemInfoSource.disconnectActive();
+            vmSource.disconnectActive();
+            desktopIconSource.disconnectActive();
+            browserProfileSource.disconnectActive();
             prevCpuTicks = ({});
+            prevVmTicks = ({});
+            pssCache = ({});
             wrapperOnlyPids = ({});
             wrapperPidsLoaded = false;
             lastCpuPollTime = 0;
+            lastVmPollTime = 0;
+            lastPssPollTime = 0;
         }
     }
     Component.onCompleted: {
         syncPopupHeight();
         if (isWindowVisible) {
-            desktopIconSource.fetchIcons();
             firstUpdatePending = true;
-            triggerRefresh();
+            if (!desktopIconsLoaded) {
+                desktopIconSource.fetchIcons();
+                triggerRefresh(true);
+            } else {
+                triggerRefresh(false);
+            }
         }
     }
     onSortColumnChanged: rebuildRows()
     onSortAscendingChanged: rebuildRows()
+
+    ListModel {
+        id: rowsModel
+    }
 
     Timer {
         id: heightReconcileTimer
@@ -825,7 +926,7 @@ Item {
             "org.kde.kdeconnect": "services",
             "org.kde.kwalletd6": "services",
             "org.kde.kclockd": "services",
-            "ser@1000.service/session.slice/xdg-permission-store.service": "services",
+            "session.slice/xdg-permission-store.service": "services",
             "xdg-permission-store.service": "services"
         }
         applicationOverrides: {
@@ -879,7 +980,7 @@ Item {
 
     Sensors.Sensor {
         sensorId: "cpu/all/coreCount"
-        enabled: !root.coreCountLoaded
+        enabled: root.isWindowVisible && !root.coreCountLoaded
         onValueChanged: {
             if (value !== undefined && Number(value) > 0) {
                 root.cpuCoreCount = Math.round(Number(value));
@@ -918,14 +1019,31 @@ Item {
     Plasma5Support.DataSource {
         id: systemInfoSource
 
+        property bool inFlight: false
+
+        function disconnectActive() {
+            var active = connectedSources.slice();
+            for (var i = 0; i < active.length; i++)
+                disconnectSource(active[i]);
+            inFlight = false;
+        }
+
         function fetch() {
+            if (inFlight || !root.isWindowVisible)
+                return;
+
+            inFlight = true;
             connectSource("read up _ < /proc/uptime 2>/dev/null || up=''; cpu_t=''; gpu_t=''; for d in /sys/class/hwmon/hwmon*; do read n < \"$d/name\" 2>/dev/null || continue; case \"$n\" in k10temp|coretemp|zenpower|zenergy) [ -z \"$cpu_t\" ] && { read cpu_t < \"$d/temp1_input\" 2>/dev/null || for tf in \"$d\"/temp*_input; do read cpu_t < \"$tf\" 2>/dev/null && break; done; } ;; amdgpu|radeon|nouveau|xe|i915) [ -z \"$gpu_t\" ] && { read gpu_t < \"$d/temp1_input\" 2>/dev/null || for tf in \"$d\"/temp*_input; do read gpu_t < \"$tf\" 2>/dev/null && break; done; } ;; esac; done; printf '%s|%s|%s\\n' \"$up\" \"$cpu_t\" \"$gpu_t\"");
         }
 
         engine: "executable"
         connectedSources: []
         onNewData: function(source, data) {
+            inFlight = false;
             disconnectSource(source);
+            if (!root.isWindowVisible)
+                return;
+
             var stdout = (data["stdout"] || "").trim();
             var parts = stdout.split("|");
             if (parts.length >= 3) {
@@ -943,6 +1061,8 @@ Item {
                     var cpuC = Math.round(cpuRaw / 1000);
                     root.cpuTempVal = cpuC;
                     root.cpuTempStr = cpuC + "°C";
+                } else {
+                    root.hwmonCpuFound = false;
                 }
 
                 var gpuRaw = parseFloat(parts[2]);
@@ -951,7 +1071,12 @@ Item {
                     var gpuC = Math.round(gpuRaw / 1000);
                     root.gpuTempVal = gpuC;
                     root.gpuTempStr = gpuC + "°C";
+                } else {
+                    root.hwmonGpuFound = false;
                 }
+            } else {
+                root.hwmonCpuFound = false;
+                root.hwmonGpuFound = false;
             }
             root.hwmonChecked = true;
         }
@@ -960,14 +1085,31 @@ Item {
     Plasma5Support.DataSource {
         id: vmSource
 
+        property bool inFlight: false
+
+        function disconnectActive() {
+            var active = connectedSources.slice();
+            for (var i = 0; i < active.length; i++)
+                disconnectSource(active[i]);
+            inFlight = false;
+        }
+
         function fetchVMs() {
-            connectSource("ps -C qemu-system-x86_64 -o pid,%cpu,rss,cmd --no-headers 2>/dev/null || true");
+            if (inFlight || !root.isWindowVisible)
+                return;
+
+            inFlight = true;
+            connectSource("python3 -c 'import os, json\npage_kb = os.sysconf(\"SC_PAGE_SIZE\") / 1024.0\nclk_tck = os.sysconf(\"SC_CLK_TCK\")\nvms = []\nfor e in os.scandir(\"/proc\"):\n    if not e.name.isdigit(): continue\n    pid = e.name\n    try:\n        with open(f\"/proc/{pid}/cmdline\", \"rb\") as f: raw = f.read()\n        if not raw: continue\n        argv = [a.decode(\"utf-8\", \"ignore\") for a in raw.rstrip(b\"\\x00\").split(b\"\\x00\")]\n        if not argv: continue\n        base = os.path.basename(argv[0]).lower()\n        if not base.startswith(\"qemu-system-\"): continue\n        with open(f\"/proc/{pid}/stat\", \"r\") as f: s = f.read()\n        ap = s[s.rfind(\")\") + 2:].split()\n        if len(ap) < 13: continue\n        ticks = int(ap[11]) + int(ap[12])\n        rss_kb = 0.0\n        try:\n            with open(f\"/proc/{pid}/statm\", \"r\") as f: sm = f.read().split()\n            if len(sm) >= 2: rss_kb = int(sm[1]) * page_kb\n        except (OSError, ValueError):\n            if len(ap) >= 22: rss_kb = int(ap[21]) * page_kb\n        vm_name = \"QEMU VM\"\n        for i, a in enumerate(argv[1:], 1):\n            if a == \"-name\" and i + 1 < len(argv):\n                val = argv[i + 1]\n                vm_name = val.split(\"guest=\", 1)[1].split(\",\", 1)[0] if \"guest=\" in val else val.split(\",\", 1)[0]\n                break\n            if a.startswith(\"-name=\"):\n                val = a[6:]\n                vm_name = val.split(\"guest=\", 1)[1].split(\",\", 1)[0] if \"guest=\" in val else val.split(\",\", 1)[0]\n                break\n        vms.append({\"pid\": int(pid), \"ticks\": ticks, \"rssKb\": rss_kb, \"name\": vm_name})\n    except (OSError, ValueError, IndexError): continue\nprint(json.dumps({\"clkTck\": clk_tck, \"vms\": vms}))' 2>/dev/null || true");
         }
 
         engine: "executable"
         connectedSources: []
         onNewData: function(source, data) {
+            inFlight = false;
             disconnectSource(source);
+            if (!root.isWindowVisible)
+                return;
+
             var stdout = data["stdout"] || "";
             root.parseVMs(stdout);
         }
@@ -976,41 +1118,77 @@ Item {
     Plasma5Support.DataSource {
         id: desktopIconSource
 
+        property bool inFlight: false
+
+        function disconnectActive() {
+            var active = connectedSources.slice();
+            for (var i = 0; i < active.length; i++)
+                disconnectSource(active[i]);
+            inFlight = false;
+        }
+
         function fetchIcons() {
-            connectSource("python3 -c \"import glob, os, re, json, shlex\nskip = {'sh','bash','zsh','fish','dash','env','python','python3','python2','perl','ruby','node','java','flatpak','gio','xdg-open','pkexec','sudo','systemd-run','bwrap','srt-bwrap','firejail','dwarfs','fusermount','fusermount3','xdg-dbus-proxy','zypak-helper','zypak-sandbox','zen','zen-bin','firefox','firefox-bin','chrome','google-chrome','chromium','brave','brave-browser'}\nwm_icons, exec_apps = {}, {}\nfor path in glob.glob('/usr/share/applications/*.desktop') + glob.glob(os.path.expanduser('~/.local/share/applications/*.desktop')):\n    if not os.path.exists(path): continue\n    try: content = open(path, errors='ignore').read()\n    except OSError: continue\n    sec = content.split('[Desktop Action', 1)[0]\n    ic = re.search(r'^Icon=(.*)$', sec, re.M)\n    wm = re.search(r'^StartupWMClass=(.*)$', sec, re.M)\n    if wm and ic: wm_icons[wm.group(1).strip().lower()] = ic.group(1).strip()\n    if re.search(r'^NoDisplay=true', sec, re.M | re.I) or re.search(r'^Hidden=true', sec, re.M | re.I): continue\n    tp = re.search(r'^Type=(.*)$', sec, re.M)\n    if not tp or tp.group(1).strip() != 'Application': continue\n    nm = re.search(r'^Name=(.*)$', sec, re.M)\n    ex = re.search(r'^Exec=(.*)$', sec, re.M)\n    if not (nm and ex): continue\n    try: parts = shlex.split(ex.group(1).strip())\n    except ValueError: parts = ex.group(1).strip().split()\n    idx = 0\n    if parts and os.path.basename(parts[0]) == 'env':\n        idx = 1\n        while idx < len(parts) and '=' in parts[idx]: idx += 1\n    if idx >= len(parts): continue\n    base = os.path.basename(parts[idx]).lower()\n    if base in skip or base.startswith('%'): continue\n    exec_apps[base] = {'name': nm.group(1).strip(), 'icon': ic.group(1).strip() if ic else 'application-x-executable'}\nprint(json.dumps({'wmIcons': wm_icons, 'execApps': exec_apps}))\" 2>/dev/null || echo '{}'");
+            if (inFlight || !root.isWindowVisible)
+                return;
+
+            inFlight = true;
+            connectSource("python3 -c 'import os, re, json, shlex\nskip = {\"sh\",\"bash\",\"zsh\",\"fish\",\"dash\",\"env\",\"python\",\"python3\",\"python2\",\"perl\",\"ruby\",\"node\",\"java\",\"flatpak\",\"gio\",\"xdg-open\",\"pkexec\",\"sudo\",\"systemd-run\",\"bwrap\",\"srt-bwrap\",\"firejail\",\"dwarfs\",\"fusermount\",\"fusermount3\",\"xdg-dbus-proxy\",\"zypak-helper\",\"zypak-sandbox\",\"zen\",\"zen-bin\",\"firefox\",\"firefox-bin\",\"chrome\",\"google-chrome\",\"chromium\",\"brave\",\"brave-browser\"}\ndata_home = os.environ.get(\"XDG_DATA_HOME\") or os.path.expanduser(\"~/.local/share\")\ndirs = [\"/usr/local/share/applications\", \"/usr/share/applications\", \"/var/lib/flatpak/exports/share/applications\", os.path.expanduser(\"~/.local/share/flatpak/exports/share/applications\"), os.path.join(data_home, \"applications\")]\nseen_dirs = set()\nwm_icons, exec_apps = {}, {}\nfor d in dirs:\n    if not d or d in seen_dirs or not os.path.isdir(d): continue\n    seen_dirs.add(d)\n    for root_dir, _, files in os.walk(d):\n        for fn in files:\n            if not fn.endswith(\".desktop\"): continue\n            path = os.path.join(root_dir, fn)\n            try:\n                with open(path, \"r\", encoding=\"utf-8\", errors=\"ignore\") as f: content = f.read()\n            except OSError: continue\n            sec = content.split(\"[Desktop Action\", 1)[0]\n            ic = re.search(r\"^Icon=(.*)$\", sec, re.M)\n            wm = re.search(r\"^StartupWMClass=(.*)$\", sec, re.M)\n            if wm and ic: wm_icons[wm.group(1).strip().lower()] = ic.group(1).strip()\n            if re.search(r\"^NoDisplay=true\", sec, re.M | re.I) or re.search(r\"^Hidden=true\", sec, re.M | re.I): continue\n            tp = re.search(r\"^Type=(.*)$\", sec, re.M)\n            if not tp or tp.group(1).strip() != \"Application\": continue\n            nm = re.search(r\"^Name=(.*)$\", sec, re.M)\n            ex = re.search(r\"^Exec=(.*)$\", sec, re.M)\n            if not (nm and ex): continue\n            try: parts = shlex.split(ex.group(1).strip())\n            except ValueError: parts = ex.group(1).strip().split()\n            idx = 0\n            if parts and os.path.basename(parts[0]) == \"env\":\n                idx = 1\n                while idx < len(parts) and \"=\" in parts[idx]: idx += 1\n            if idx >= len(parts): continue\n            base = os.path.basename(parts[idx]).lower()\n            if base in skip or base.startswith(\"%\"): continue\n            exec_apps[base] = {\"name\": nm.group(1).strip(), \"icon\": ic.group(1).strip() if ic else \"application-x-executable\"}\nprint(json.dumps({\"ok\": True, \"wmIcons\": wm_icons, \"execApps\": exec_apps}))' 2>/dev/null || echo \"{}\"" );
         }
 
         engine: "executable"
         connectedSources: []
         onNewData: function(source, data) {
+            inFlight = false;
             disconnectSource(source);
+            if (!root.isWindowVisible)
+                return;
+
             try {
                 var parsed = JSON.parse((data["stdout"] || "{}").trim() || "{}");
-                if (parsed && typeof parsed === "object") {
+                if (parsed && typeof parsed === "object" && parsed.ok === true) {
                     root.cachedDesktopIcons = parsed.wmIcons || ({});
                     root.cachedDesktopApps = parsed.execApps || ({});
                     root.desktopIconsLoaded = true;
-                    if (root.isWindowVisible) {
-                        browserProfileSource.fetchBrowserProfiles();
-                        root.rebuildRows();
-                    }
                 }
             } catch (e) {}
+            if (root.isWindowVisible) {
+                browserProfileSource.fetchBrowserProfiles();
+                root.rebuildRows();
+            }
         }
     }
 
     Plasma5Support.DataSource {
         id: browserProfileSource
 
+        property bool inFlight: false
+
+        function disconnectActive() {
+            var active = connectedSources.slice();
+            for (var i = 0; i < active.length; i++)
+                disconnectSource(active[i]);
+            inFlight = false;
+        }
+
         function fetchBrowserProfiles() {
+            if (inFlight || !root.isWindowVisible)
+                return;
+
+            inFlight = true;
+            var now = Date.now();
+            var needPss = (root.lastPssPollTime <= 0 || (now - root.lastPssPollTime) >= 10000) ? "1" : "0";
             var baseList = Object.keys(root.cachedDesktopApps || {}).filter(function(k) { return /^[a-z0-9._+-]+$/.test(k); }).join(",");
-            connectSource("python3 -c \"import os\nnames = {'firefox','firefox-bin','chrome','google-chrome','chromium','brave','brave-browser'}\nwrappers = {'bwrap','srt-bwrap','xdg-dbus-proxy','firejail','dwarfs','fusermount','fusermount3','zypak-helper','zypak-sandbox'}\ndesk = set('" + baseList + "'.split(',')) - {''}\nprocs, app_procs, wrap = [], [], []\nfor e in os.scandir('/proc'):\n    if not e.name.isdigit(): continue\n    pid = e.name\n    try:\n        with open(f'/proc/{pid}/cmdline', 'rb') as f: raw = f.read()\n        if not raw:\n            with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n            ap = s[s.rfind(')')+2:].split()\n            if ap and ap[0] == 'Z': wrap.append(pid)\n            continue\n        cmd = raw.replace(b'\\x00', b' ').decode('utf-8', 'ignore')\n        exe = cmd.split(None, 1)[0].lower() if cmd.strip() else ''\n        base = exe.rsplit('/', 1)[-1]\n        if base in wrappers or base.startswith('glycin-'):\n            wrap.append(pid)\n            continue\n        is_browser = ('/zen/' in exe or base.startswith('zen') or base in names)\n        is_desk = (not is_browser and base in desk)\n        if not (is_browser or is_desk): continue\n        with open(f'/proc/{pid}/stat', 'r') as f: s = f.read()\n        ap = s[s.rfind(')')+2:].split()\n        if len(ap) < 22: continue\n        pss = int(ap[21]) * 4\n        try:\n            with open(f'/proc/{pid}/smaps_rollup', 'r') as f:\n                for line in f:\n                    if line.startswith('Pss:'):\n                        pss = int(line.split()[1]); break\n        except OSError: pass\n        if is_browser:\n            procs.append(f'{pid} {int(ap[1])} {int(ap[11])+int(ap[12])} {pss} {cmd}')\n        else:\n            app_procs.append(f'APP:{pid} {int(ap[1])} {int(ap[11])+int(ap[12])} {pss} {base}')\n    except (OSError, ValueError): continue\nprint('WRAPPERS:' + ','.join(wrap))\nif app_procs: print('\\n'.join(app_procs))\nif procs: print('\\n'.join(procs))\" 2>/dev/null || true");
+            connectSource("python3 -c 'import os, sys, json\nneed_pss = (sys.argv[1] == \"1\") if len(sys.argv) > 1 else True\ndesk = set(sys.argv[2].split(\",\")) - {\"\"} if len(sys.argv) > 2 else set()\nnames = {\"firefox\",\"firefox-bin\",\"chrome\",\"google-chrome\",\"chromium\",\"brave\",\"brave-browser\"}\nwrappers = {\"bwrap\",\"srt-bwrap\",\"xdg-dbus-proxy\",\"firejail\",\"dwarfs\",\"fusermount\",\"fusermount3\",\"zypak-helper\",\"zypak-sandbox\"}\npage_kb = os.sysconf(\"SC_PAGE_SIZE\") / 1024.0\nclk_tck = os.sysconf(\"SC_CLK_TCK\")\nprocs, apps, wrap = [], [], []\nfor e in os.scandir(\"/proc\"):\n    if not e.name.isdigit(): continue\n    pid = e.name\n    try:\n        with open(f\"/proc/{pid}/cmdline\", \"rb\") as f: raw = f.read()\n        if not raw:\n            with open(f\"/proc/{pid}/stat\", \"r\") as f: s = f.read()\n            ap = s[s.rfind(\")\") + 2:].split()\n            if ap and ap[0] == \"Z\": wrap.append(pid)\n            continue\n        argv = [a.decode(\"utf-8\", \"ignore\") for a in raw.rstrip(b\"\\x00\").split(b\"\\x00\")]\n        exe = argv[0].lower() if argv else \"\"\n        base = exe.rsplit(\"/\", 1)[-1]\n        if base in wrappers or base.startswith(\"glycin-\"):\n            wrap.append(pid)\n            continue\n        is_zen = (\"/zen/\" in exe or base in (\"zen\", \"zen-bin\") or base.startswith((\"zen-\", \"zen.\")))\n        is_browser = is_zen or (base in names)\n        is_desk = (not is_browser and base in desk)\n        if not (is_browser or is_desk): continue\n        with open(f\"/proc/{pid}/stat\", \"r\") as f: s = f.read()\n        ap = s[s.rfind(\")\") + 2:].split()\n        if len(ap) < 20: continue\n        ppid = int(ap[1])\n        ticks = int(ap[11]) + int(ap[12])\n        start_t = ap[19]\n        rss_kb = 0.0\n        try:\n            with open(f\"/proc/{pid}/statm\", \"r\") as f: sm = f.read().split()\n            if len(sm) >= 2: rss_kb = int(sm[1]) * page_kb\n        except (OSError, ValueError):\n            if len(ap) >= 22: rss_kb = int(ap[21]) * page_kb\n        pss_kb = -1.0\n        if need_pss:\n            try:\n                with open(f\"/proc/{pid}/smaps_rollup\", \"r\") as f:\n                    for line in f:\n                        if line.startswith(\"Pss:\"):\n                            pss_kb = float(line.split()[1]); break\n            except (OSError, ValueError, IndexError):\n                pss_kb = rss_kb\n        if is_browser:\n            is_child = any(a == \"-contentproc\" or a.startswith(\"--type=\") for a in argv[1:])\n            if not is_child:\n                name_arg = \"\"\n                p_arg = \"\"\n                prof_arg = \"\"\n                i = 1\n                n = len(argv)\n                while i < n:\n                    a = argv[i]\n                    if a == \"--name\" and i + 1 < n and not name_arg:\n                        name_arg = argv[i + 1]; i += 2; continue\n                    if a.startswith(\"--name=\") and not name_arg:\n                        name_arg = a[7:]\n                    elif a == \"-P\" and i + 1 < n and not p_arg:\n                        p_arg = argv[i + 1]; i += 2; continue\n                    elif a.startswith(\"-P=\") and not p_arg:\n                        p_arg = a[3:]\n                    elif a in (\"-profile\", \"--profile\") and i + 1 < n and not prof_arg:\n                        prof_arg = argv[i + 1]; i += 2; continue\n                    elif a.startswith(\"-profile=\") and not prof_arg:\n                        prof_arg = a[9:]\n                    elif a.startswith(\"--profile=\") and not prof_arg:\n                        prof_arg = a[10:]\n                    i += 1\n                procs.append([int(pid), ppid, ticks, start_t, rss_kb, pss_kb, exe, 0, 0, name_arg, p_arg, prof_arg])\n            else:\n                parent_arg = 0\n                i = 1\n                n = len(argv)\n                while i < n:\n                    a = argv[i]\n                    if a == \"-parentPid\" and i + 1 < n:\n                        try: parent_arg = int(argv[i + 1])\n                        except ValueError: pass\n                        i += 2; continue\n                    if a.startswith(\"-parentPid=\"):\n                        try: parent_arg = int(a[11:])\n                        except ValueError: pass\n                    i += 1\n                procs.append([int(pid), ppid, ticks, start_t, rss_kb, pss_kb, exe, 1, parent_arg, \"\", \"\", \"\"])\n        else:\n            apps.append([int(pid), ppid, ticks, start_t, rss_kb, pss_kb, base])\n    except (OSError, ValueError, IndexError): continue\nprint(json.dumps({\"clkTck\": clk_tck, \"needPss\": need_pss, \"wrappers\": wrap, \"apps\": apps, \"browsers\": procs}))' " + needPss + " '" + baseList + "' 2>/dev/null || true");
         }
 
         engine: "executable"
         connectedSources: []
         onNewData: function(source, data) {
+            inFlight = false;
             disconnectSource(source);
+            if (!root.isWindowVisible)
+                return;
+
             var stdout = data["stdout"] || "";
             root.parseBrowserProfiles(stdout);
         }
@@ -1028,18 +1206,9 @@ Item {
             id: topInfoRow
 
             Layout.fillWidth: true
-            visible: (root.uptimeDisplayMode !== 0 && root.systemUptimeStr !== "") || root.cpuTempStr !== "" || root.gpuTempStr !== ""
+            visible: root.showTopInfoBar
             Layout.leftMargin: Kirigami.Units.smallSpacing * 2
             Layout.rightMargin: Kirigami.Units.smallSpacing * 2 + (Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing * 2) / 2
-
-            InfoMetric {
-                id: uptimeLabel
-
-                visible: root.uptimeDisplayMode !== 0 && root.systemUptimeStr !== ""
-                nameText: i18n("Uptime:")
-                valueText: root.systemUptimeStr
-                valueColor: root.uptimeDataColor
-            }
 
             Item {
                 Layout.fillWidth: true
@@ -1048,7 +1217,7 @@ Item {
             RowLayout {
                 id: tempsGroup
 
-                visible: root.cpuTempStr !== "" || root.gpuTempStr !== ""
+                visible: root.showTopInfoBar
                 spacing: Kirigami.Units.largeSpacing
 
                 InfoMetric {
@@ -1087,7 +1256,8 @@ Item {
                 label: i18n("Process Name")
                 col: "name"
                 alignment: Qt.AlignLeft
-                extraText: ""
+                extraText: (root.uptimeDisplayMode === 1 && root.systemUptimeStr !== "") ? (i18n("Uptime:") + " " + root.systemUptimeStr) : ""
+                extraColor: root.uptimeDataColor
                 onSortClicked: {
                     if (root.sortColumn === "name") {
                         root.sortAscending = !root.sortAscending;
@@ -1135,149 +1305,167 @@ Item {
 
         }
 
-        RowLayout {
+        ListView {
+            id: listView
+
             Layout.fillWidth: true
             Layout.fillHeight: true
+            clip: true
+            model: rowsModel
             spacing: 0
 
-            ListView {
-                id: listView
-
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                model: root.rows
-                spacing: 0
-
-                Kirigami.PlaceholderMessage {
-                    anchors.centerIn: parent
-                    width: parent.width - Kirigami.Units.gridUnit * 4
-                    visible: root.rows.length === 0
-                    icon.name: "application-x-executable"
-                    text: i18n("No running applications found")
-                }
-
-                delegate: Item {
-                    id: delegateRoot
-
-                    width: listView.width
-                    height: Math.max(Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 4, row.implicitHeight)
-                    Component.onCompleted: {
-                        if (row.implicitHeight > root.measuredRowH)
-                            root.measuredRowH = Math.ceil(row.implicitHeight);
-                    }
-
-                    HoverHandler {
-                        id: delegateHover
-                    }
-
-                    Rectangle {
-                        anchors.fill: parent
-                        anchors.leftMargin: 2
-                        anchors.rightMargin: 2
-                        color: Kirigami.Theme.highlightColor
-                        opacity: delegateHover.hovered ? 0.08 : 0
-                        radius: 4
-
-                        Behavior on opacity {
-                            NumberAnimation {
-                                duration: 100
-                            }
-
-                        }
-
-                    }
-
-                    RowLayout {
-                        id: row
-
-                        anchors.fill: parent
-                        anchors.leftMargin: Kirigami.Units.smallSpacing * 2
-                        anchors.rightMargin: Kirigami.Units.smallSpacing * 2
-                        spacing: Kirigami.Units.smallSpacing
-
-                        Kirigami.Icon {
-                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                            source: modelData.iconName
-                        }
-
-                        QQC2.Label {
-                            Layout.fillWidth: true
-                            text: modelData.appName || i18n("Unknown")
-                            elide: Text.ElideRight
-                            font.weight: Font.Medium
-                        }
-
-                        QQC2.Label {
-                            Layout.preferredWidth: root.cpuWidth
-                            text: modelData.cpuFmt
-                            horizontalAlignment: Text.AlignRight
-                            font.features: {
-                                "tnum": 1
-                            }
-                        }
-
-                        QQC2.Label {
-                            Layout.preferredWidth: root.memWidth
-                            text: modelData.memFmt
-                            horizontalAlignment: Text.AlignRight
-                            font.features: {
-                                "tnum": 1
-                            }
-                        }
-
-                        QQC2.ToolButton {
-                            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing * 2
-                            Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing * 2
-                            icon.width: Kirigami.Units.iconSizes.smallMedium
-                            icon.height: Kirigami.Units.iconSizes.smallMedium
-                            icon.name: "process-stop"
-                            display: QQC2.AbstractButton.IconOnly
-                            text: i18n("Kill process")
-                            enabled: modelData.pids && modelData.pids.length > 0
-                            QQC2.ToolTip.text: i18n("Kill process")
-                            QQC2.ToolTip.visible: hovered
-                            QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                            onClicked: {
-                                if (modelData.pids && modelData.pids.length > 0) {
-                                    killDialog.pids = modelData.pids;
-                                    killDialog.open();
-                                }
-                            }
-                        }
-
-                    }
-
-                    Rectangle {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        height: 1
-                        color: Kirigami.Theme.textColor
-                        opacity: 0.15
-                    }
-
-                }
-
-            }
-
-            QQC2.ScrollBar {
+            QQC2.ScrollBar.vertical: QQC2.ScrollBar {
                 id: vertScrollBar
 
-                Layout.fillHeight: true
-                orientation: Qt.Vertical
-                size: listView.visibleArea.heightRatio
-                position: listView.visibleArea.yPosition
-                active: listView.moving || vertScrollBar.hovered || vertScrollBar.pressed
                 policy: QQC2.ScrollBar.AsNeeded
-                onPositionChanged: {
-                    if (active)
-                        listView.contentY = position * listView.contentHeight;
-
-                }
             }
 
+            Kirigami.PlaceholderMessage {
+                anchors.centerIn: parent
+                width: parent.width - Kirigami.Units.gridUnit * 4
+                visible: rowsModel.count === 0
+                icon.name: "application-x-executable"
+                text: i18n("No running applications found")
+            }
+
+            delegate: Item {
+                id: delegateRoot
+
+                required property int index
+                required property string rowId
+                required property string appName
+                required property string iconName
+                required property string cpuFmt
+                required property string memFmt
+                required property int pidCount
+
+                width: listView.width - (vertScrollBar.size < 1.0 ? vertScrollBar.width : 0)
+                height: Math.max(Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 4, row.implicitHeight)
+                Component.onCompleted: {
+                    if (delegateRoot.index === 0 || row.implicitHeight > root.measuredRowH)
+                        root.measuredRowH = Math.ceil(row.implicitHeight);
+                }
+
+                HoverHandler {
+                    id: delegateHover
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.leftMargin: 2
+                    anchors.rightMargin: 2
+                    color: Kirigami.Theme.highlightColor
+                    opacity: delegateHover.hovered ? 0.08 : 0
+                    radius: 4
+
+                    Behavior on opacity {
+                        NumberAnimation {
+                            duration: 100
+                        }
+
+                    }
+
+                }
+
+                RowLayout {
+                    id: row
+
+                    anchors.fill: parent
+                    anchors.leftMargin: Kirigami.Units.smallSpacing * 2
+                    anchors.rightMargin: Kirigami.Units.smallSpacing * 2
+                    spacing: Kirigami.Units.smallSpacing
+                    onImplicitHeightChanged: {
+                        if (implicitHeight > 0 && (delegateRoot.index === 0 || implicitHeight > root.measuredRowH))
+                            root.measuredRowH = Math.ceil(implicitHeight);
+                    }
+
+                    Kirigami.Icon {
+                        Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                        source: delegateRoot.iconName
+                    }
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        text: delegateRoot.appName || i18n("Unknown")
+                        elide: Text.ElideRight
+                        font.weight: Font.Medium
+                    }
+
+                    QQC2.Label {
+                        Layout.preferredWidth: root.cpuWidth
+                        text: delegateRoot.cpuFmt
+                        horizontalAlignment: Text.AlignRight
+                        font.features: {
+                            "tnum": 1
+                        }
+                    }
+
+                    QQC2.Label {
+                        Layout.preferredWidth: root.memWidth
+                        text: delegateRoot.memFmt
+                        horizontalAlignment: Text.AlignRight
+                        font.features: {
+                            "tnum": 1
+                        }
+                    }
+
+                    QQC2.ToolButton {
+                        Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing * 2
+                        Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing * 2
+                        icon.width: Kirigami.Units.iconSizes.smallMedium
+                        icon.height: Kirigami.Units.iconSizes.smallMedium
+                        icon.name: "process-stop"
+                        display: QQC2.AbstractButton.IconOnly
+                        text: i18n("Stop process")
+                        enabled: delegateRoot.pidCount > 0
+                        QQC2.ToolTip.text: i18n("Stop process")
+                        QQC2.ToolTip.visible: hovered
+                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                        onClicked: {
+                            var targetPids = root.rowPidsById[delegateRoot.rowId] || [];
+                            if (targetPids.length > 0) {
+                                killDialog.targetAppName = delegateRoot.appName || i18n("Unknown");
+                                killDialog.pids = targetPids.slice();
+                                killDialog.open();
+                            }
+                        }
+                    }
+
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: Kirigami.Theme.textColor
+                    opacity: 0.15
+                }
+
+            }
+
+        }
+
+        RowLayout {
+            id: bottomStatusBar
+
+            Layout.fillWidth: true
+            visible: root.showBottomStatusBar
+            Layout.leftMargin: Kirigami.Units.smallSpacing * 2
+            Layout.rightMargin: Kirigami.Units.smallSpacing * 2
+
+            InfoMetric {
+                id: bottomUptimeMetric
+
+                nameText: i18n("Uptime:")
+                valueText: root.systemUptimeStr
+                valueColor: root.uptimeDataColor
+            }
+
+            Item {
+                Layout.fillWidth: true
+            }
         }
 
     }
@@ -1285,16 +1473,34 @@ Item {
     Kirigami.PromptDialog {
         id: killDialog
 
+        property string targetAppName: ""
         property var pids: []
 
-        title: i18n("Kill Process?")
-        subtitle: i18n("Are you sure you want to terminate this process?")
-        standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
-        onAccepted: {
-            if (pids && pids.length > 0)
-                processController.sendSignal(pids, 9);
+        title: i18n("Stop %1?", targetAppName || i18n("Process"))
+        subtitle: i18np("Choose how to stop %2 (%1 process).", "Choose how to stop %2 (%1 processes).", pids.length, targetAppName || i18n("this application"))
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: i18n("Terminate")
+                icon.name: "process-stop"
+                onTriggered: {
+                    if (killDialog.pids && killDialog.pids.length > 0)
+                        processController.sendSignal(killDialog.pids, 15);
 
-        }
+                    killDialog.close();
+                }
+            },
+            Kirigami.Action {
+                text: i18n("Force Kill")
+                icon.name: "edit-delete"
+                onTriggered: {
+                    if (killDialog.pids && killDialog.pids.length > 0)
+                        processController.sendSignal(killDialog.pids, 9);
+
+                    killDialog.close();
+                }
+            }
+        ]
     }
 
     component InfoMetric: RowLayout {
@@ -1331,6 +1537,7 @@ Item {
         property string col: ""
         property int alignment: Qt.AlignLeft
         property string extraText: ""
+        property color extraColor: Kirigami.Theme.textColor
 
         signal sortClicked()
 
@@ -1395,8 +1602,8 @@ Item {
                 visible: extraText !== ""
                 font.pointSize: Kirigami.Theme.defaultFont.pointSize * 0.85
                 font.italic: true
-                color: Kirigami.Theme.textColor
-                opacity: 0.8
+                color: extraColor
+                opacity: 0.9
             }
 
         }
