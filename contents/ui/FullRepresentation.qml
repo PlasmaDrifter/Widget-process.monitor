@@ -27,7 +27,7 @@ Item {
         var hardMax = Math.floor(Math.min(aH, sH * 0.95) - Kirigami.Units.gridUnit * 2);
         return Math.max(marginsH + headerH + rowH * 4, hardMax);
     }
-    readonly property bool showTopInfoBar: root.cpuTempStr !== "" || root.gpuTempStr !== ""
+    readonly property bool showTopInfoBar: (root.uptimeDisplayMode === 1 && root.systemUptimeStr !== "") || root.cpuTempStr !== "" || root.gpuTempStr !== ""
     readonly property bool showBottomStatusBar: root.uptimeDisplayMode === 2 && root.systemUptimeStr !== ""
     // While the model is loading rows is empty; use a tall enough fallback
     // so Plasma never caches a 1-row height.  Once data arrives we snap to
@@ -1210,6 +1210,15 @@ Item {
             Layout.leftMargin: Kirigami.Units.smallSpacing * 2
             Layout.rightMargin: Kirigami.Units.smallSpacing * 2 + (Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing * 2) / 2
 
+            InfoMetric {
+                id: uptimeLabel
+
+                visible: root.uptimeDisplayMode === 1 && root.systemUptimeStr !== ""
+                nameText: i18n("Uptime:")
+                valueText: root.systemUptimeStr
+                valueColor: root.uptimeDataColor
+            }
+
             Item {
                 Layout.fillWidth: true
             }
@@ -1256,8 +1265,7 @@ Item {
                 label: i18n("Process Name")
                 col: "name"
                 alignment: Qt.AlignLeft
-                extraText: (root.uptimeDisplayMode === 1 && root.systemUptimeStr !== "") ? (i18n("Uptime:") + " " + root.systemUptimeStr) : ""
-                extraColor: root.uptimeDataColor
+                extraText: ""
                 onSortClicked: {
                     if (root.sortColumn === "name") {
                         root.sortAscending = !root.sortAscending;
@@ -1339,7 +1347,7 @@ Item {
                 required property string memFmt
                 required property int pidCount
 
-                width: listView.width - (vertScrollBar.size < 1.0 ? vertScrollBar.width : 0)
+                width: listView.width
                 height: Math.max(Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 4, row.implicitHeight)
                 Component.onCompleted: {
                     if (delegateRoot.index === 0 || row.implicitHeight > root.measuredRowH)
